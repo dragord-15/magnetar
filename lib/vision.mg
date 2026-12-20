@@ -113,6 +113,38 @@ struct VisionStream {
     char* buf;       // rgb24 read buffer
 }
 
+// Classification labels (compatible with existing color/motion labels 1..5)
+const int VISION_LABEL_UNKNOWN      = 0;
+const int VISION_LABEL_RED          = 1;
+const int VISION_LABEL_GREEN        = 2;
+const int VISION_LABEL_BLUE         = 3;
+const int VISION_LABEL_MOTION       = 5;
+const int VISION_LABEL_FACE         = 10;
+const int VISION_LABEL_HUMAN        = 11;
+const int VISION_LABEL_INANIMATE    = 12;
+const int VISION_LABEL_VEHICLE      = 13;
+const int VISION_LABEL_MOVING_OTHER = 14;
+
+struct VisionFaceDB {
+    int count;
+    int capacity;
+    char* names;    // char*[capacity] packed as 8-byte pointers
+    char* vectors;  // capacity * 16 * 4 bytes (int32 descriptors)
+}
+
+struct VisionTracker {
+    int count;
+    int next_id;
+    int max_dist;
+    char* ids;
+    char* labels;
+    char* cxs;
+    char* cys;
+    char* vxs;
+    char* vys;
+    char* ages;
+}
+
 static char** VISION_ENVP = null;
 static int VISION_ENV_LOADED = 0;
 static int VISION_TMP_COUNTER = 0;
@@ -982,6 +1014,512 @@ fn vision_draw_objects(Image* img, VisionResult* res, int r, int g, int b) -> vo
     }
 }
 
+// =============================================================================
+// Face Detection, Face Recognition, Human / Inanimate / Motion Classification
+// =============================================================================
+
+fn vision_label_name(int label) -> string {
+    if (label == VISION_LABEL_RED) { return "red"; }
+    if (label == VISION_LABEL_GREEN) { return "green"; }
+    if (label == VISION_LABEL_BLUE) { return "blue"; }
+    if (label == VISION_LABEL_MOTION) { return "motion"; }
+    if (label == VISION_LABEL_FACE) { return "face"; }
+    if (label == VISION_LABEL_HUMAN) { return "human"; }
+    if (label == VISION_LABEL_INANIMATE) { return "inanimate"; }
+    if (label == VISION_LABEL_VEHICLE) { return "vehicle"; }
+    if (label == VISION_LABEL_MOVING_OTHER) { return "moving_object"; }
+    return "unknown";
+}
+
+// YCbCr + RGB skin-tone test (robust across indoor/outdoor lighting)
+fn vision_is_skin_pixel(int r, int g, int b) -> bool {
+    int y  = (77 * r + 150 * g + 29 * b) / 256;
+    int cb = 128 + (-43 * r - 85 * g + 128 * b) / 256;
+    int cr = 128 + (128 * r - 107 * g - 21 * b) / 256;
+    if (y < 40) { return false; }
+    if (cb < 77 || cb > 129) { return false; }
+    if (cr < 132 || cr > 176) { return false; }
+    if (r <= g || r <= b) { return false; }
+    if (v_abs(r - g) < 10) { return false; }
+    return true;
+}
+
+fn _v_luma_at(Image* img, int x, int y) -> int {
+    int cx = v_clamp(x, 0, img.width - 1);
+    int cy = v_clamp(y, 0, img.height - 1);
+    int off = cy * img.stride + cx * 4;
+    int r = v_byte(img.data, off);
+    int g = v_byte(img.data, off + 1);
+    int b = v_byte(img.data, off + 2);
+    return (77 * r + 150 * g + 29 * b) / 256;
+}
+
+// Permille (0..1000) of skin pixels inside bbox
+fn vision_region_skin_ratio(Image* img, int x0, int y0, int bw, int bh) -> int {
+    if (img == null || img.data == null || bw <= 0 || bh <= 0) { return 0; }
+    int x1 = v_min(img.width, x0 + bw);
+    int y1 = v_min(img.height, y0 + bh);
+    int sx = v_max(0, x0);
+    int sy = v_max(0, y0);
+    int total = 0;
+    int skin = 0;
+    int step = 1;
+    if (bw * bh > 4000) { step = 2; }
+    int y = sy;
+    while (y < y1) {
+        int x = sx;
+        while (x < x1) {
+            int off = y * img.stride + x * 4;
+            int r = v_byte(img.data, off);
+            int g = v_byte(img.data, off + 1);
+            int b = v_byte(img.data, off + 2);
+            if (vision_is_skin_pixel(r, g, b)) { skin = skin + 1; }
+            total = total + 1;
+            x = x + step;
+        }
+        y = y + step;
+    }
+    if (total <= 0) { return 0; }
+    return (skin * 1000) / total;
+}
+
+// Mean gradient edge energy (0..1000+) inside bbox
+fn vision_region_edge_density(Image* img, int x0, int y0, int bw, int bh) -> int {
+    if (img == null || img.data == null || bw <= 2 || bh <= 2) { return 0; }
+    int sx = v_max(1, x0);
+    int sy = v_max(1, y0);
+    int x1 = v_min(img.width - 1, x0 + bw);
+    int y1 = v_min(img.height - 1, y0 + bh);
+    int step = 1;
+    if (bw * bh > 4000) { step = 2; }
+    int sum = 0;
+    int count = 0;
+    int y = sy;
+    while (y < y1) {
+        int x = sx;
+        while (x < x1) {
+            int gx = v_abs(_v_luma_at(img, x + 1, y) - _v_luma_at(img, x - 1, y));
+            int gy = v_abs(_v_luma_at(img, x, y + 1) - _v_luma_at(img, x, y - 1));
+            sum = sum + gx + gy;
+            count = count + 1;
+            x = x + step;
+        }
+        y = y + step;
+    }
+    if (count <= 0) { return 0; }
+    return sum / count;
+}
+
+fn _v_band_mean_luma(Image* img, int x0, int y0, int x1, int y1) -> int {
+    int sx = v_max(0, x0);
+    int sy = v_max(0, y0);
+    int ex = v_min(img.width, x1);
+    int ey = v_min(img.height, y1);
+    int sum = 0;
+    int cnt = 0;
+    int y = sy;
+    while (y < ey) {
+        int x = sx;
+        while (x < ex) {
+            sum = sum + _v_luma_at(img, x, y);
+            cnt = cnt + 1;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    if (cnt <= 0) { return 128; }
+    return sum / cnt;
+}
+
+// Compute facial geometry + Haar-like eye/mouth contrast score (0..100)
+fn _v_face_score(Image* img, VisionObject cand) -> int {
+    if (cand.w < 12 || cand.h < 12) { return 0; }
+    // Aspect ratio: faces are roughly 0.70..1.90 height/width
+    int ar = (cand.h * 100) / cand.w;
+    if (ar < 70 || ar > 210) { return 0; }
+
+    int score = 20;
+    int skin_ratio = vision_region_skin_ratio(img, cand.x, cand.y, cand.w, cand.h);
+    if (skin_ratio < 350) { return 0; }
+    if (skin_ratio >= 500) { score = score + 20; } else { score = score + 10; }
+
+    // Forehead vs Eye-band vs Cheek-band (Haar-like vertical contrast)
+    int fh_luma = _v_band_mean_luma(img, cand.x + cand.w / 5, cand.y + cand.h / 12,
+                                     cand.x + (cand.w * 4) / 5, cand.y + (cand.h * 22) / 100);
+    int eye_luma = _v_band_mean_luma(img, cand.x + cand.w / 6, cand.y + (cand.h * 24) / 100,
+                                      cand.x + (cand.w * 5) / 6, cand.y + (cand.h * 45) / 100);
+    int chk_luma = _v_band_mean_luma(img, cand.x + cand.w / 5, cand.y + (cand.h * 48) / 100,
+                                      cand.x + (cand.w * 4) / 5, cand.y + (cand.h * 66) / 100);
+    if (eye_luma + 5 < fh_luma || eye_luma + 5 < chk_luma) { score = score + 25; }
+
+    // Bilateral symmetry between left eye region and right eye region
+    int le = _v_band_mean_luma(img, cand.x + (cand.w * 15) / 100, cand.y + (cand.h * 25) / 100,
+                               cand.x + (cand.w * 45) / 100, cand.y + (cand.h * 45) / 100);
+    int re = _v_band_mean_luma(img, cand.x + (cand.w * 55) / 100, cand.y + (cand.h * 25) / 100,
+                               cand.x + (cand.w * 85) / 100, cand.y + (cand.h * 45) / 100);
+    if (v_abs(le - re) < 28) { score = score + 20; }
+
+    // Mouth band contrast against cheeks
+    int mouth_luma = _v_band_mean_luma(img, cand.x + (cand.w * 28) / 100, cand.y + (cand.h * 68) / 100,
+                                        cand.x + (cand.w * 72) / 100, cand.y + (cand.h * 84) / 100);
+    if (mouth_luma + 4 < chk_luma) { score = score + 15; }
+    return score;
+}
+
+// Detect human faces in an image (returns count, populates res with VISION_LABEL_FACE)
+fn vision_detect_faces(Image* img, int min_area, VisionResult* res) -> int {
+    if (res == null) { return 0; }
+    vision_result_reset(res);
+    if (img == null || img.data == null) { return 0; }
+    int w = img.width;
+    int h = img.height;
+    int total = w * h;
+    if (total <= 0) { return 0; }
+    _v_ensure_scratch(total);
+    char* mask = V_SCRATCH_MASK;
+
+    int i = 0;
+    while (i < total) {
+        int y = i / w;
+        int x = i - y * w;
+        int off = y * img.stride + x * 4;
+        int r = v_byte(img.data, off);
+        int g = v_byte(img.data, off + 1);
+        int b = v_byte(img.data, off + 2);
+        if (vision_is_skin_pixel(r, g, b)) { *(mask + i) = 1; } else { *(mask + i) = 0; }
+        i = i + 1;
+    }
+
+    VisionResult cands;
+    vision_result_init(&cands, res.capacity > 0 ? res.capacity : 16);
+    int raw_n = _v_detect_from_mask(img, mask, min_area, VISION_LABEL_FACE, &cands);
+    res.width = w;
+    res.height = h;
+    int j = 0;
+    while (j < raw_n) {
+        VisionObject c = vision_get_object(&cands, j);
+        int fscore = _v_face_score(img, c);
+        if (fscore >= 55) {
+            c.label = VISION_LABEL_FACE;
+            vision_result_add(res, c);
+        }
+        j = j + 1;
+    }
+    vision_result_free(&cands);
+    return res.count;
+}
+
+// Extract a 16-value normalized facial descriptor for face recognition/matching
+fn vision_face_encode(Image* img, VisionObject face, int* out_vec16) -> bool {
+    if (img == null || img.data == null || out_vec16 == null) { return false; }
+    if (face.w < 8 || face.h < 8) { return false; }
+
+    // 4x4 grid of normalized local luminance relative to mean face luma
+    int mean_luma = _v_band_mean_luma(img, face.x, face.y, face.x + face.w, face.y + face.h);
+    if (mean_luma < 1) { mean_luma = 1; }
+    int gy = 0;
+    while (gy < 4) {
+        int gx = 0;
+        while (gx < 4) {
+            int bx0 = face.x + (face.w * gx) / 4;
+            int by0 = face.y + (face.h * gy) / 4;
+            int bx1 = face.x + (face.w * (gx + 1)) / 4;
+            int by1 = face.y + (face.h * (gy + 1)) / 4;
+            int cell = _v_band_mean_luma(img, bx0, by0, bx1, by1);
+            out_vec16[gy * 4 + gx] = (cell * 500) / mean_luma;
+            gx = gx + 1;
+        }
+        gy = gy + 1;
+    }
+    return true;
+}
+
+// L1 distance between two 16-value face encodings (0 = identical)
+fn vision_face_distance(int* vec_a, int* vec_b) -> int {
+    if (vec_a == null || vec_b == null) { return 999999; }
+    int dist = 0;
+    int i = 0;
+    while (i < 16) {
+        dist = dist + v_abs(vec_a[i] - vec_b[i]);
+        i = i + 1;
+    }
+    return dist;
+}
+
+fn vision_face_match(int* vec_a, int* vec_b, int tolerance) -> bool {
+    return vision_face_distance(vec_a, vec_b) <= tolerance;
+}
+
+fn vision_facedb_init(VisionFaceDB* db, int capacity) -> void {
+    if (db == null) { return; }
+    if (capacity < 4) { capacity = 4; }
+    db.count = 0;
+    db.capacity = capacity;
+    db.names = alloc<char>(capacity * 8);
+    db.vectors = alloc<char>(capacity * 16 * 4);
+}
+
+fn vision_facedb_free(VisionFaceDB* db) -> void {
+    if (db == null) { return; }
+    if (db.names != null) { free(db.names); db.names = null; }
+    if (db.vectors != null) { free(db.vectors); db.vectors = null; }
+    db.count = 0;
+    db.capacity = 0;
+}
+
+fn vision_facedb_add(VisionFaceDB* db, string name, int* vec16) -> bool {
+    if (db == null || vec16 == null || db.count >= db.capacity) { return false; }
+    int idx = db.count;
+    char** nptr = cast<char**>(db.names);
+    nptr[idx] = cast<char*>(name);
+    int i = 0;
+    while (i < 16) {
+        v_wr32(db.vectors, (idx * 16 + i) * 4, vec16[i]);
+        i = i + 1;
+    }
+    db.count = db.count + 1;
+    return true;
+}
+
+fn vision_facedb_identify(VisionFaceDB* db, int* vec16, int tolerance) -> string {
+    if (db == null || vec16 == null || db.count <= 0) { return "Unknown"; }
+    int best_idx = -1;
+    int best_dist = tolerance + 1;
+    int* tmp = alloc<int>(16);
+    int idx = 0;
+    while (idx < db.count) {
+        int i = 0;
+        while (i < 16) {
+            tmp[i] = v_rd32(db.vectors, (idx * 16 + i) * 4);
+            i = i + 1;
+        }
+        int d = vision_face_distance(vec16, tmp);
+        if (d < best_dist) {
+            best_dist = d;
+            best_idx = idx;
+        }
+        idx = idx + 1;
+    }
+    free(tmp);
+    if (best_idx < 0) { return "Unknown"; }
+    char** nptr = cast<char**>(db.names);
+    return cast<string>(nptr[best_idx]);
+}
+
+// Check if two bounding boxes overlap
+fn _v_boxes_overlap(VisionObject a, VisionObject b) -> bool {
+    if (a.x + a.w < b.x || b.x + b.w < a.x) { return false; }
+    if (a.y + a.h < b.y || b.y + b.h < a.y) { return false; }
+    return true;
+}
+
+// Classify moving objects into HUMAN, VEHICLE, or MOVING_OTHER
+fn vision_classify_motion(VisionMotion* m, Image* img, int min_area, VisionResult* res) -> int {
+    if (res == null) { return 0; }
+    int n = vision_motion_detect(m, img, min_area, res);
+    if (n <= 0) { return 0; }
+
+    VisionResult faces;
+    vision_result_init(&faces, 8);
+    int fn_cnt = vision_detect_faces(img, 80, &faces);
+
+    int i = 0;
+    while (i < res.count) {
+        VisionObject o = vision_get_object(res, i);
+        int has_face = 0;
+        int fi = 0;
+        while (fi < fn_cnt) {
+            VisionObject f = vision_get_object(&faces, fi);
+            if (_v_boxes_overlap(o, f)) { has_face = 1; break; }
+            fi = fi + 1;
+        }
+        int head_skin = vision_region_skin_ratio(img, o.x, o.y, o.w, v_max(8, (o.h * 45) / 100));
+        int edges = vision_region_edge_density(img, o.x, o.y, o.w, o.h);
+        int label = VISION_LABEL_MOVING_OTHER;
+        if (has_face == 1 || (o.h * 100 >= o.w * 120 && head_skin >= 120 && edges >= 8)) {
+            label = VISION_LABEL_HUMAN;
+        } else if (o.w * 100 >= o.h * 150 && o.area >= min_area * 3 && edges >= 12 && head_skin < 80) {
+            label = VISION_LABEL_VEHICLE;
+        }
+        v_wr32(res.labels, i * 4, label);
+        i = i + 1;
+    }
+    vision_result_free(&faces);
+    return res.count;
+}
+
+// Detect static / inanimate structured objects (non-moving, high edge density, non-skin)
+fn vision_detect_inanimate(VisionMotion* m, Image* img, int min_area, VisionResult* res) -> int {
+    if (res == null) { return 0; }
+    vision_result_reset(res);
+    if (img == null || img.data == null) { return 0; }
+    int w = img.width;
+    int h = img.height;
+    int total = w * h;
+    if (total <= 0) { return 0; }
+    _v_ensure_scratch(total);
+    char* mask = V_SCRATCH_MASK;
+
+    int y = 0;
+    while (y < h) {
+        int x = 0;
+        while (x < w) {
+            int idx = y * w + x;
+            int off = y * img.stride + x * 4;
+            int r = v_byte(img.data, off);
+            int g = v_byte(img.data, off + 1);
+            int b = v_byte(img.data, off + 2);
+            int is_moving = 0;
+            if (m != null && m.initialized == 1 && m.prev != null && m.prev.data != null && m.w == w && m.h == h) {
+                int poff = y * m.prev.stride + x * 4;
+                int d = v_abs(r - v_byte(m.prev.data, poff))
+                      + v_abs(g - v_byte(m.prev.data, poff + 1))
+                      + v_abs(b - v_byte(m.prev.data, poff + 2));
+                if (d > m.threshold) { is_moving = 1; }
+            }
+            int gx = v_abs(_v_luma_at(img, x + 1, y) - _v_luma_at(img, x - 1, y));
+            int gy = v_abs(_v_luma_at(img, x, y + 1) - _v_luma_at(img, x, y - 1));
+            if (is_moving == 0 && !vision_is_skin_pixel(r, g, b) && (gx + gy) >= 24) {
+                *(mask + idx) = 1;
+            } else {
+                *(mask + idx) = 0;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    int cnt = _v_detect_from_mask(img, mask, min_area, VISION_LABEL_INANIMATE, res);
+    return cnt;
+}
+
+// Unified scene analyzer: faces + moving humans/vehicles/objects + static inanimate objects
+fn vision_analyze_scene(VisionMotion* m, Image* img, int min_area, VisionResult* res) -> int {
+    if (res == null) { return 0; }
+    vision_result_reset(res);
+    if (img == null || img.data == null) { return 0; }
+
+    VisionResult tmp;
+    vision_result_init(&tmp, 16);
+
+    // 1) Detect static inanimate objects first (before motion_detect updates prev frame)
+    int inan_n = vision_detect_inanimate(m, img, min_area, &tmp);
+    int i = 0;
+    while (i < inan_n) {
+        vision_result_add(res, vision_get_object(&tmp, i));
+        i = i + 1;
+    }
+
+    // 2) Detect and classify moving objects (HUMAN / VEHICLE / MOVING_OTHER)
+    if (m != null) {
+        int mot_n = vision_classify_motion(m, img, min_area, &tmp);
+        i = 0;
+        while (i < mot_n) {
+            vision_result_add(res, vision_get_object(&tmp, i));
+            i = i + 1;
+        }
+    }
+
+    // 3) Detect faces
+    int face_n = vision_detect_faces(img, v_max(64, min_area / 2), &tmp);
+    i = 0;
+    while (i < face_n) {
+        vision_result_add(res, vision_get_object(&tmp, i));
+        i = i + 1;
+    }
+
+    vision_result_free(&tmp);
+    return res.count;
+}
+
+// Multi-frame centroid object tracker
+fn vision_tracker_init(VisionTracker* tr, int max_dist) -> void {
+    if (tr == null) { return; }
+    tr.count = 0;
+    tr.next_id = 1;
+    tr.max_dist = max_dist > 0 ? max_dist : 60;
+    int cap = 32;
+    tr.ids = alloc<char>(cap * 4);
+    tr.labels = alloc<char>(cap * 4);
+    tr.cxs = alloc<char>(cap * 4);
+    tr.cys = alloc<char>(cap * 4);
+    tr.vxs = alloc<char>(cap * 4);
+    tr.vys = alloc<char>(cap * 4);
+    tr.ages = alloc<char>(cap * 4);
+}
+
+fn vision_tracker_free(VisionTracker* tr) -> void {
+    if (tr == null) { return; }
+    if (tr.ids != null) { free(tr.ids); tr.ids = null; }
+    if (tr.labels != null) { free(tr.labels); tr.labels = null; }
+    if (tr.cxs != null) { free(tr.cxs); tr.cxs = null; }
+    if (tr.cys != null) { free(tr.cys); tr.cys = null; }
+    if (tr.vxs != null) { free(tr.vxs); tr.vxs = null; }
+    if (tr.vys != null) { free(tr.vys); tr.vys = null; }
+    if (tr.ages != null) { free(tr.ages); tr.ages = null; }
+    tr.count = 0;
+}
+
+fn vision_tracker_update(VisionTracker* tr, VisionResult* res) -> void {
+    if (tr == null || res == null) { return; }
+    int n = res.count;
+    if (n > 32) { n = 32; }
+    int i = 0;
+    while (i < n) {
+        VisionObject o = vision_get_object(res, i);
+        int best = -1;
+        int best_d = tr.max_dist * tr.max_dist + 1;
+        int j = 0;
+        while (j < tr.count) {
+            int dx = o.cx - v_rd32(tr.cxs, j * 4);
+            int dy = o.cy - v_rd32(tr.cys, j * 4);
+            int d2 = dx * dx + dy * dy;
+            if (d2 < best_d) { best_d = d2; best = j; }
+            j = j + 1;
+        }
+        int tid = 0;
+        if (best >= 0) {
+            tid = v_rd32(tr.ids, best * 4);
+            int vx = o.cx - v_rd32(tr.cxs, best * 4);
+            int vy = o.cy - v_rd32(tr.cys, best * 4);
+            v_wr32(tr.vxs, best * 4, vx);
+            v_wr32(tr.vys, best * 4, vy);
+            v_wr32(tr.cxs, best * 4, o.cx);
+            v_wr32(tr.cys, best * 4, o.cy);
+            v_wr32(tr.labels, best * 4, o.label);
+            v_wr32(tr.ages, best * 4, v_rd32(tr.ages, best * 4) + 1);
+        } else if (tr.count < 32) {
+            int slot = tr.count;
+            tid = tr.next_id;
+            tr.next_id = tr.next_id + 1;
+            v_wr32(tr.ids, slot * 4, tid);
+            v_wr32(tr.labels, slot * 4, o.label);
+            v_wr32(tr.cxs, slot * 4, o.cx);
+            v_wr32(tr.cys, slot * 4, o.cy);
+            v_wr32(tr.vxs, slot * 4, 0);
+            v_wr32(tr.vys, slot * 4, 0);
+            v_wr32(tr.ages, slot * 4, 1);
+            tr.count = tr.count + 1;
+        }
+        if (tid > 0) { v_wr32(res.ids, i * 4, tid); }
+        i = i + 1;
+    }
+}
+
+fn vision_draw_scene(Image* img, VisionResult* res) -> void {
+    if (img == null || res == null) { return; }
+    int i = 0;
+    while (i < res.count) {
+        VisionObject o = vision_get_object(res, i);
+        if (o.label == VISION_LABEL_FACE) { vision_draw_object(img, o, 0, 255, 255); }
+        else if (o.label == VISION_LABEL_HUMAN) { vision_draw_object(img, o, 40, 255, 80); }
+        else if (o.label == VISION_LABEL_VEHICLE) { vision_draw_object(img, o, 255, 160, 0); }
+        else if (o.label == VISION_LABEL_INANIMATE) { vision_draw_object(img, o, 120, 160, 255); }
+        else { vision_draw_object(img, o, 255, 255, 0); }
+        i = i + 1;
+    }
+}
+
 fn vision_object_steer_x(VisionObject obj, int img_w) -> int {
     if (img_w <= 0) { return 0; }
     int center = img_w / 2;
@@ -1029,3 +1567,4 @@ fn vision_result_info(VisionResult* res) -> void {
         i = i + 1;
     }
 }
+

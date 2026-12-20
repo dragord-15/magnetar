@@ -53,9 +53,14 @@ void backend_result_init(BackendResult* result) {
     result->code_size = 0;
     result->rodata = NULL;
     result->rodata_size = 0;
+    result->pool_start = 0;
     result->num_exports = 0;
     result->patches = NULL;
     result->num_patches = 0;
+    result->needed = NULL;
+    result->num_needed = 0;
+    result->dynamic_imports = NULL;
+    result->num_dynamic_imports = 0;
 }
 
 void backend_result_free(BackendResult* result) {
@@ -69,5 +74,14 @@ void backend_result_free(BackendResult* result) {
             free(result->patches[i].name);
         }
         free(result->patches);
+    }
+    for (int i = 0; i < result->num_needed; i++) free(result->needed[i]);
+    free(result->needed);
+    if (result->dynamic_imports) {
+        for (int i = 0; i < result->num_dynamic_imports; i++) {
+            free(result->dynamic_imports[i].symbol);
+            free(result->dynamic_imports[i].library);
+        }
+        free(result->dynamic_imports);
     }
 }

@@ -58,7 +58,7 @@ void a64_nop(A64Buf* b) { a64_emit32(b, 0xD503201F); }
 void a64_ret(A64Buf* b) { a64_emit32(b, 0xD65F03C0); }
 void a64_svc(A64Buf* b) { a64_emit32(b, 0xD4000001); }
 
-/* AAPCS64 requires SP to be 16-byte aligned at public interfaces.  Linux
+/* AAPCS64 requires SP to be 16-byte aligned at public call boundaries.  Linux
    already guarantees this at process entry, but enforcing it explicitly makes
    the contract clear for linked objects.  Go through x9 because logical
    immediates encode xzr, not sp, for register number 31. */
@@ -146,6 +146,16 @@ void a64_eor_reg(A64Buf* b, int rd, int rn, int rm) {
 void a64_lsr_imm(A64Buf* b, int rd, int rn, uint32_t shift) {
     uint32_t s = shift & 63;
     a64_emit32(b, 0xD3400000u | (s << 16) | (63u << 10) |
+                  (((uint32_t)rn & 31) << 5) | ((uint32_t)rd & 31));
+}
+
+void a64_lsl_imm(A64Buf* b, int rd, int rn, uint32_t shift) {
+    /* LSL #s alias of UBFM x, x, #(64-s), #(63-s); s==0 => mov. */
+    uint32_t s = shift & 63;
+    if (s == 0) { a64_emit32(b, 0xAA0003E0u | (((uint32_t)rn & 31) << 16) | ((uint32_t)rd & 31)); return; }
+    uint32_t immr = (64u - s) & 63u;
+    uint32_t imms = (63u - s) & 63u;
+    a64_emit32(b, 0xD3400000u | (immr << 16) | (imms << 10) |
                   (((uint32_t)rn & 31) << 5) | ((uint32_t)rd & 31));
 }
 

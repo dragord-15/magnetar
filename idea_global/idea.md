@@ -1,0 +1,1 @@
+make a notification  library  for magnetar for example take a look at this library: https://github.com/notifly-app/notifly 

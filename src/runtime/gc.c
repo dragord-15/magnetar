@@ -19,9 +19,9 @@ void* GC_alloc(size_t size) {
     gc_head = obj;
     bytes_allocated += size;
     
-    if (bytes_allocated > 1024 * 1024) { // Trigger collection after 1MB
-        GC_collect();
-    }
+    /* Mark phase is not yet implemented; do not auto-sweep live objects.
+       Callers or GC_shutdown() handle cleanup explicitly until root scanning exists. */
+    (void)0;
     return (void*)(obj + 1);
 }
 

@@ -64,6 +64,11 @@ typedef enum {
     AST_TERNARY_EXPR
 } ASTNodeType;
 
+typedef enum {
+    MAG_ABI_MAGNETAR = 0,
+    MAG_ABI_C = 1
+} MagAbi;
+
 typedef struct ASTNode {
     ASTNodeType type;
     Token token; // Representative token
@@ -77,6 +82,9 @@ typedef struct ASTNode {
     bool bool_value;
     bool is_volatile;
     char char_value;
+    MagAbi ffi_abi;
+    char* ffi_library;
+    char* ffi_symbol;
 } ASTNode;
 
 ASTNode* ASTNode_create(ASTNodeType type, Token token);

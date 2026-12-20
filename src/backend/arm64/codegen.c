@@ -94,6 +94,7 @@ typedef struct {
 typedef struct {
     char* name; size_t offset; ValueKind ret_kind; bool is_extern;
     char* ret_type_name; int ret_size;
+    char* ffi_symbol; MagAbi ffi_abi;
 } Func;
 
 typedef enum { RELOC_BRANCH=0, RELOC_ADDR=1, RELOC_DATA_ADDR=2 } RelocType;
@@ -295,7 +296,14 @@ static const char* arm_call_target(ArmGen* g, ASTNode* n, char* buf, size_t cap,
         }
         return method?method:"";
     }
-    if (n&&n->child_count>0&&n->children[0]->token.text) return n->children[0]->token.text;
+    if (n&&n->child_count>0&&n->children[0]->token.text) {
+        const char* name = n->children[0]->token.text;
+        for (int i=0;i<g->func_count;i++) {
+            Func* f=&g->funcs[i];
+            if (f->name && f->ffi_symbol && !strcmp(f->name,name)) return f->ffi_symbol;
+        }
+        return name;
+    }
     return "";
 }
 static Func* arm_find_func(ArmGen* g, const char* name) {
@@ -345,7 +353,8 @@ static size_t arm_find_label(ArmGen* g, const char* name, bool* found) {
         if (!strcmp(g->labels[i].name,name)) { if(found)*found=true; return g->labels[i].pos; }
     for (int i=0;i<g->func_count;i++)
         if (!strcmp(g->funcs[i].name,name)) { if(found)*found=true; return g->funcs[i].offset; }
-    if(found)*found=false; return 0;
+    if(found)*found=false;
+    return 0;
 }
 
 static bool arm_is_func_name(ArmGen* g, const char* name) {
@@ -546,6 +555,8 @@ static void arm_collect_funcs(ArmGen* g, ASTNode* n) {
             f->name = n->token.text ? strdup(n->token.text) : strdup("unknown");
             f->ret_kind = func_ret_kind(n);
             f->is_extern = (n->int_value&0xFF)==1;
+            f->ffi_abi = n->ffi_abi;
+            f->ffi_symbol = n->ffi_symbol ? strdup(n->ffi_symbol) : NULL;
             if (f->ret_kind==VK_ANY) f->ret_size=16;
             if (n->string_value) {
                 StructType* rst=lookup_struct(n->string_value);
@@ -665,8 +676,8 @@ static int arm_any_tag(ArmGen* g, ASTNode* n) {
     if (n->type==AST_CAST_EXPR && (int)n->int_value==T_ANY && n->child_count>0)
         return arm_any_tag(g,n->children[0]);
     if (arm_is_any_expr(g,n) && n->type==AST_BINARY_EXPR &&
-        (n->token.type==T_EQ||n->token.type==T_NEQ||n->token.type==T_LT||
-         n->token.type==T_LE||n->token.type==T_GT||n->token.type==T_GE))
+        ((int)n->token.type==(int)T_EQ||(int)n->token.type==(int)T_NEQ||(int)n->token.type==(int)T_LT||
+         (int)n->token.type==(int)T_LE||(int)n->token.type==(int)T_GT||(int)n->token.type==(int)T_GE))
         return ANY_TAG_INT;
     switch (arm_expr_kind(g,n)) {
         case VK_FLOAT:  return ANY_TAG_FLOAT;
@@ -704,7 +715,7 @@ static ValueKind arm_expr_kind(ArmGen* g, ASTNode* n) {
             if (n->token.type==TOK_ASSIGN)
                 return n->child_count?arm_expr_kind(g,n->children[0]):VK_INT;
             if (n->token.type==TOK_PLUS && arm_is_string_expr(g,n)) return VK_STRING;
-            if (n->token.type>=T_EQ && n->token.type<=T_OR) {
+            if ((int)n->token.type>=(int)T_EQ && (int)n->token.type<=(int)T_OR) {
                 if (arm_is_any_expr(g,n->child_count>0?n->children[0]:NULL) ||
                     arm_is_any_expr(g,n->child_count>1?n->children[1]:NULL)) return VK_ANY;
                 return VK_INT;
@@ -1335,6 +1346,9 @@ static void arm_builtin(ArmGen* g, ASTNode* n, const char* name) {
     if (!strcmp(name,"rand_int")) {
         arm_add_reloc(g,"mag_rand",a64_bl(&g->code),RELOC_BRANCH); return;
     }
+    if (!strcmp(name,"rand_float")) {
+        arm_add_reloc(g,"mag_rand_float",a64_bl(&g->code),RELOC_BRANCH); return;
+    }
     if (!strcmp(name,"sqrt")) {
         if(n->child_count>1) arm_expr(g,n->children[1]);
         a64_fmov_s_w(&g->code,0,0); a64_fsqrt(&g->code,0,0); a64_fmov_w_s(&g->code,0,0); return;
@@ -1824,7 +1838,14 @@ static void arm_expr(ArmGen* g, ASTNode* n) {
             int eidx=arm_save_scratch(g,0);
             arm_expr(g,n->children[0]);
             arm_load_scratch(g,10,sidx);
-            a64_mov_imm(&g->code,11,8);
+            int slice_stride = 8;
+            if (n->children[0]->type == AST_IDENTIFIER_EXPR && n->children[0]->token.text) {
+                Sym* ss = arm_find_sym(g, n->children[0]->token.text);
+                if (ss && ss->elem_size > 0) slice_stride = ss->elem_size;
+                else if (ss && (ss->kind == VK_CHAR || ss->kind == VK_STRING || ss->kind == VK_BOOL)) slice_stride = 1;
+                else if (ss && ss->kind == VK_FLOAT) slice_stride = 4;
+            }
+            a64_mov_imm(&g->code,11,(uint64_t)slice_stride);
             a64_mul(&g->code,10,10,11);
             a64_add_reg(&g->code,0,0,10);
             arm_release_scratch(g,eidx);
@@ -3182,7 +3203,6 @@ static void arm_emit_runtime(ArmGen* g) {
         a64_cset(c, 9, scc[i]); a64_mov_imm(c, 13, ANY_TAG_INT);
         icj[i]=a64_b(c);
     }
-    size_t int_end = a64_size(c);
 
     /* Float path. */
     a64_patch_cond(c->data, go_float1, a64_size(c));
@@ -3228,7 +3248,6 @@ static void arm_emit_runtime(ArmGen* g) {
         a64_cset(c, 9, scc[i]); a64_mov_imm(c, 13, ANY_TAG_INT);
         fcj[i]=a64_b(c);
     }
-    size_t float_end=a64_size(c);
 
     /* Common store. */
     size_t common = a64_size(c);
@@ -3359,12 +3378,27 @@ static void arm_emit_runtime(ArmGen* g) {
     a64_epilogue(c, 48);
 
     arm_add_label(g, "mag_rand", a64_size(c));
-    a64_mov_imm(c, 9, 6364136223846793005ULL);
-    a64_mov_imm(c, 10, 1442695040888963407ULL);
-    a64_mul(c, 27, 27, 9);
-    a64_add_reg(c, 27, 27, 10);
-    a64_mov_imm(c, 11, 0x7FFFFFFFULL);
-    a64_and_reg(c, 0, 27, 11);
+    a64_mov_imm(c, 9, 0x9E3779B97F4A7C15ULL);
+    a64_eor_reg(c, 27, 27, 9);
+    a64_lsl_imm(c, 10, 27, 13); a64_eor_reg(c, 27, 27, 10);
+    a64_lsr_imm(c, 10, 27, 7);  a64_eor_reg(c, 27, 27, 10);
+    a64_lsl_imm(c, 10, 27, 17); a64_eor_reg(c, 27, 27, 10);
+    a64_mov_imm(c, 9, 0xBF58476D1CE4E5B9ULL);
+    a64_mul(c, 0, 27, 9);
+    a64_ret(c);
+
+    arm_add_label(g, "mag_rand_float", a64_size(c));
+    a64_mov_imm(c, 9, 0x9E3779B97F4A7C15ULL);
+    a64_eor_reg(c, 27, 27, 9);
+    a64_lsl_imm(c, 10, 27, 13); a64_eor_reg(c, 27, 27, 10);
+    a64_lsr_imm(c, 10, 27, 7);  a64_eor_reg(c, 27, 27, 10);
+    a64_lsl_imm(c, 10, 27, 17); a64_eor_reg(c, 27, 27, 10);
+    a64_lsr_imm(c, 0, 27, 40); /* 24 bits */
+    a64_scvtf(c, 0, 0);        /* scvtf s0, x0 */
+    a64_mov_imm(c, 9, 0x33800000ULL); /* 1/2^24 as float bits */
+    a64_fmov_s_w(c, 1, 9);
+    a64_fmul(c, 0, 0, 1);
+    a64_fmov_w_s(c, 0, 0);
     a64_ret(c);
 
     /* Integer division/modulo by zero: write the diagnostic and exit(1),
@@ -3411,7 +3445,7 @@ bool ArmGen_write_elf(const char* path, BackendResult* r) {
     uint8_t ph[56] = {0};
     put32(ph, 1);          /* PT_LOAD */
     put32(ph+4, 7);        /* RWX */
-    put64(ph+8, 64);
+    put64(ph+8, 0);
     put64(ph+16, ELF_BASE);
     put64(ph+24, ELF_BASE);
     put64(ph+32, file_size);
@@ -3435,7 +3469,10 @@ static void arm_cleanup(ArmGen* g) {
     if (!g) return;
     for (int i = 0; i < g->local_count; i++) free_sym(&g->locals[i]);
     for (int i = 0; i < g->global_count; i++) free_sym(&g->globals[i]);
-    for (int i = 0; i < g->func_count; i++) free(g->funcs[i].name);
+    for (int i = 0; i < g->func_count; i++) {
+        free(g->funcs[i].name);
+        free(g->funcs[i].ffi_symbol);
+    }
     for (int i = 0; i < g->label_count; i++) free(g->labels[i].name);
     for (int i = 0; i < g->reloc_count; i++) free(g->relocs[i].name);
     for (int i = 0; i < g->data_reloc_count; i++) free(g->data_relocs[i].name);
@@ -3538,6 +3575,18 @@ bool ArmGen_generate(ArmGen* g, BackendResult* result) {
             for (int j = 0; j < i; j++)
                 if (!strcmp(g->relocs[j].name, rel->name)) { duplicate = true; break; }
             if (duplicate) continue;
+            for (int f = 0; f < g->func_count; f++) {
+                Func* fn = &g->funcs[f];
+                if (!fn->is_extern || fn->ffi_abi != MAG_ABI_C) continue;
+                const char* sym = fn->ffi_symbol ? fn->ffi_symbol : fn->name;
+                if (!strcmp(sym, rel->name) || !strcmp(fn->name, rel->name)) {
+                    fprintf(stderr,
+                            "[ffi] unresolved C ABI symbol '%s' from extern '%s'; "
+                            "no safe stub is available\n", sym, fn->name);
+                    arm_cleanup(g);
+                    return false;
+                }
+            }
             size_t stub_pos = a64_size(&g->code);
             if (!arm_emit_stub(&g->code, rel->name)) {
                 fprintf(stderr, "Error: unresolved ARM64 external '%s'.\n",

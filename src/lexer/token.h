@@ -47,10 +47,8 @@ typedef enum {
     
     TOK_ERROR,
     TOK_UNKNOWN,
-    /* Appended last on purpose: several backends encode TokenType values in
-       object files, so inserting a keyword in the middle would shift every
-       later opcode and corrupt emitted metadata. */
-    TOK_KW_DOUBLE
+    /* Only tools that opt in (mgfmt/mglint) emit it. */
+    TOK_COMMENT
 } TokenType;
 
 typedef struct {

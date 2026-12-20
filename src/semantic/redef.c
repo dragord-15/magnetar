@@ -1,4 +1,5 @@
 #include "redef.h"
+#include "../utils/diagnostics.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,11 +66,13 @@ void semantic_warn_redefinitions(ASTNode* program) {
             }
         }
         if (found >= 0) {
+            int first_line = diag_map_source_line(seen[found].line);
+            int cur_line = diag_map_source_line(node->token.line);
             fprintf(stderr,
                     "Warning: redefinition of %s '%s' (first definition at line %d wins; "
                     "this one is at line %d, column %d)\n",
-                    kind_name(kind), name, seen[found].line,
-                    node->token.line, node->token.column);
+                    kind_name(kind), name, first_line,
+                    cur_line, node->token.column);
             continue;
         }
         if (count < MAX_SEEN_DEFS) {

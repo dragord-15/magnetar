@@ -16,6 +16,7 @@ typedef struct {
     int array_dim_count;
     int array_dims[8];
     int array_elem_type;
+    char* type_name;
     bool is_volatile;
 } StructField;
 

@@ -46,6 +46,7 @@ static int reachable_func_count = 0;
    but can be changed from the command line with `--entry <name>`. */
 static char entry_func_name[256] = "main";
 static bool entry_func_missing = false;
+static bool ffi_missing = false;
 
 void AsmGen_set_entry_name(const char* name) {
     if (!name || !*name) {
@@ -67,6 +68,8 @@ typedef struct {
     bool is_array;          /* yields its ADDRESS on read, like a local array */
     bool has_runtime_init;  /* initializer must run in the .ginit region */
     bool is_volatile;       /* every access must reach memory */
+    ASTNode *decl;          /* source declaration, for array literal pooling */
+    char *elem_string_labels[16];
 } StaticVarEntry;
 
 static StaticVarEntry static_vars[2048];
@@ -148,8 +151,12 @@ static StaticVarEntry* register_static_var(ASTNode* decl) {
     sv->is_array = false;
     sv->has_runtime_init = false;
     sv->is_volatile = decl->is_volatile;
+    sv->decl = decl;
 
-    if (decl->string_value) {
+    if (decl->string_value &&
+        decl->int_value != TOK_KW_PTR && decl->int_value != TOK_KW_REF &&
+        decl->int_value != TOK_KW_OWN && decl->int_value != TOK_KW_RAW &&
+        decl->int_value != TOK_KW_FIXED) {
         StructType* st = lookup_struct(decl->string_value);
         if (st && st->field_count > 0) {
             sv->is_struct = true;
@@ -158,8 +165,10 @@ static StaticVarEntry* register_static_var(ASTNode* decl) {
     }
     if (decl->int_value == TOK_KW_FIXED) {
         sv->is_array = true;
+        TokenType elem_t = (TokenType)decl->char_value;
+        int width = (elem_t == TOK_KW_ANY) ? 16 : 8;
         if (decl->child_count > 0 && decl->children[0]->type == NODE_NUMBER)
-            sv->size = 8 * decl->children[0]->int_value;
+            sv->size = width * decl->children[0]->int_value;
         if (sv->size < 8) sv->size = 8;
     }
 
@@ -185,7 +194,7 @@ static StaticVarEntry* register_static_var(ASTNode* decl) {
    (.ginit) region. Value lands in RAX (or XMM0 for floats). */
 static void emit_global_runtime_init(AsmGen* gen, ASTNode* decl) {
     StaticVarEntry* sv = lookup_static_var(decl->token.text);
-    if (!sv || !sv->has_runtime_init) return;
+    if (!sv || !sv->has_runtime_init || sv->is_array) return;
     int init_idx = (decl->int_value == TOK_KW_FIXED) ? 1 : 0;
     if (decl->child_count <= init_idx) return;
     ASTNode* init = decl->children[init_idx];
@@ -219,6 +228,9 @@ static void emit_global_runtime_init(AsmGen* gen, ASTNode* decl) {
 
 typedef struct {
     char* name;
+    char* symbol;
+    char* library;
+    MagAbi abi;
 } ExternFunc;
 
 #define MAX_EXTERN_FUNCS 1024
@@ -226,6 +238,62 @@ typedef struct {
 
 static ExternFunc extern_funcs[MAX_EXTERN_FUNCS];
 static int extern_func_count = 0;
+static char* dynamic_needed[256];
+static int dynamic_needed_count = 0;
+static DynamicImport dynamic_imports[MAX_EXTERN_FUNCS];
+static int dynamic_import_count = 0;
+static bool g_dynamic_mode = false;
+static uint32_t g_pool_start = 0;
+
+static const ExternFunc* extern_func_for(const char* name) {
+    if (!name) return NULL;
+    for (int i = 0; i < extern_func_count; i++) {
+        if (extern_funcs[i].name && strcmp(extern_funcs[i].name, name) == 0)
+            return &extern_funcs[i];
+    }
+    return NULL;
+}
+
+static const char* extern_symbol_for(const char* name) {
+    const ExternFunc* fn = extern_func_for(name);
+    if (!fn) return NULL;
+    return fn->symbol && *fn->symbol ? fn->symbol : fn->name;
+}
+
+static bool extern_is_c(const char* name) {
+    const ExternFunc* fn = extern_func_for(name);
+    return fn && fn->abi == MAG_ABI_C;
+}
+
+static const char* extern_library_for(const char* name) {
+    const ExternFunc* fn = extern_func_for(name);
+    return fn ? fn->library : NULL;
+}
+
+static void dynamic_add_needed(const char* library) {
+    if (!library || !*library) return;
+    for (int i = 0; i < dynamic_needed_count; i++) {
+        if (dynamic_needed[i] && strcmp(dynamic_needed[i], library) == 0) return;
+    }
+    if (dynamic_needed_count >= (int)(sizeof(dynamic_needed) / sizeof(dynamic_needed[0]))) return;
+    dynamic_needed[dynamic_needed_count++] = strdup(library);
+}
+
+static void dynamic_add_import(const char* symbol, const char* library, uint32_t patch_offset) {
+    if (!symbol || !library || !*library) return;
+    for (int i = 0; i < dynamic_import_count; i++) {
+        if (dynamic_imports[i].symbol &&
+            strcmp(dynamic_imports[i].symbol, symbol) == 0 &&
+            dynamic_imports[i].library &&
+            strcmp(dynamic_imports[i].library, library) == 0 &&
+            dynamic_imports[i].patch_offset == patch_offset) return;
+    }
+    if (dynamic_import_count >= MAX_EXTERN_FUNCS) return;
+    dynamic_imports[dynamic_import_count].symbol = strdup(symbol);
+    dynamic_imports[dynamic_import_count].library = strdup(library);
+    dynamic_imports[dynamic_import_count].patch_offset = patch_offset;
+    dynamic_import_count++;
+}
 
 typedef struct {
     char* name;
@@ -452,9 +520,12 @@ static bool is_float_expr(ASTNode* node) {
     if (!node) return false;
     if (node->type == NODE_FLOAT_LIT || node->type == NODE_NAN_LIT ||
         node->type == NODE_INF_LIT) return true;
-    if (node->type == AST_IDENTIFIER_EXPR &&
-        (get_var_type(node->token.text) == TOK_KW_FLOAT ||
-         get_var_type(node->token.text) == TOK_KW_HALF)) return true;
+    if (node->type == AST_IDENTIFIER_EXPR) {
+        StaticVarEntry* sv = lookup_static_var(node->token.text);
+        if (sv && (sv->type == TOK_KW_FLOAT || sv->type == TOK_KW_HALF)) return true;
+        if (get_var_type(node->token.text) == TOK_KW_FLOAT ||
+            get_var_type(node->token.text) == TOK_KW_HALF) return true;
+    }
     if (node->type == AST_MEMBER_ACCESS && is_member_access_float(node)) return true;
     if (node->type == AST_UNARY_EXPR) {
         if (node->token.type == TOK_STAR)
@@ -765,6 +836,7 @@ static uint8_t any_float_setcc(TokenType op) {
 }
 
 static void emit_setcc_al_movzx(AsmGen* gen, uint8_t cc) {
+    ensure_space(gen->cg, 64);
     uint8_t* buf = cg_get_buffer(gen->cg);
     int sz = cg_get_size(gen->cg);
     buf[sz++] = 0x0F; buf[sz++] = cc; buf[sz++] = 0xC0;
@@ -779,6 +851,7 @@ static void emit_any_compare_result(AsmGen* gen, TokenType op,
 }
 
 static void emit_any_float_compare_result(AsmGen* gen, TokenType op) {
+    ensure_space(gen->cg, 64);
     uint8_t* buf = cg_get_buffer(gen->cg);
     int sz = cg_get_size(gen->cg);
     buf[sz++] = 0x0F; buf[sz++] = 0x2E; buf[sz++] = 0xC1; /* ucomiss xmm0,xmm1 */
@@ -983,6 +1056,7 @@ static void emit_task_fork(AsmGen* gen, ASTNode* block, const char* prefix) {
     StaticVarEntry* pipes = lookup_static_var("__task_pipes");
     if (pipes) {
         cg_emit_mov_reg_reg(gen->cg, REG_R11, REG_R10);
+        ensure_space(gen->cg, 64);
         uint8_t* buf = cg_get_buffer(gen->cg);
         int sz = cg_get_size(gen->cg);
         buf[sz++] = 0x49; buf[sz++] = 0x81; buf[sz++] = 0xE3; /* and r11, imm32 */
@@ -1099,16 +1173,21 @@ static FuncSig* lookup_func_sig(const char* name, int argc) {
 
 static void register_func_sig(ASTNode* fn) {
     if (!fn || !fn->token.text) return;
+    bool is_extern_decl = (fn->int_value & 0xFF) == 1;
+    bool is_c_extern = is_extern_decl && fn->ffi_abi == MAG_ABI_C;
+    int child_count = fn->child_count;
+    if (!is_c_extern && child_count > 0) child_count--;
+    int param_count = child_count > 0 ? child_count : 0;
     for (int i = 0; i < func_sig_count; i++) {
         if (strcmp(func_sigs[i].name, fn->token.text) == 0 &&
-            func_sigs[i].param_count == (fn->child_count > 0 ? fn->child_count - 1 : 0)) {
+            func_sigs[i].param_count == param_count) {
             return;
         }
     }
     if (func_sig_count >= MAX_FUNC_ENTRIES) return;
     FuncSig* sig = &func_sigs[func_sig_count++];
     sig->name = strdup(fn->token.text);
-    sig->param_count = fn->child_count > 0 ? fn->child_count - 1 : 0;
+    sig->param_count = param_count;
     if (sig->param_count > MAX_SIG_PARAMS) sig->param_count = MAX_SIG_PARAMS;
     for (int i = 0; i < sig->param_count; i++)
         sig->param_types[i] = fn->children[i]->int_value;
@@ -1121,12 +1200,116 @@ static void scan_func_sigs(ASTNode* node) {
         scan_func_sigs(node->children[i]);
 }
 
+/* Incremental SysV ABI: only ordinary internal calls with up to six scalar
+   arguments are converted. Anything exotic leaves the whole program on the
+   legacy stack ABI so mixed-calling-convention bugs cannot leak into tests. */
+static bool sysv_abi_enabled = false;
+
+static X64Register sysv_arg_regs[6] = {
+    REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9
+};
+
+static bool is_sysv_scalar_type(TokenType t) {
+    switch (t) {
+        case TOK_KW_INT: case TOK_KW_BOOL: case TOK_KW_CHAR:
+        case TOK_KW_BYTE: case TOK_KW_WORD: case TOK_KW_DWORD:
+        case TOK_KW_QWORD: case TOK_KW_STRING: case TOK_KW_PTR:
+        case TOK_KW_REF: case TOK_KW_OWN: case TOK_KW_RAW:
+        case TOK_KW_NULL: case TOK_KW_TRUE: case TOK_KW_FALSE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool call_is_sysv_compatible_entry_sig(FuncSig* sig) {
+    if (!sig || sig->param_count > 6) return false;
+    for (int i = 0; i < sig->param_count; i++)
+        if (!is_sysv_scalar_type(sig->param_types[i])) return false;
+    return true;
+}
+
+static bool is_special_call_name(const char* name) {
+    return name && (strcmp(name, "print") == 0 || strcmp(name, "len") == 0 ||
+                    strcmp(name, "fn_addr") == 0 || strcmp(name, "__str_concat") == 0 ||
+                    strcmp(name, "__str_cmp") == 0 || strcmp(name, "__dyn_push") == 0 ||
+                    strcmp(name, "malloc") == 0 || strcmp(name, "free") == 0 ||
+                    strcmp(name, "exit") == 0);
+}
+
+static bool call_is_sysv_compatible(ASTNode* node) {
+    if (!sysv_abi_enabled || !node || node->type != AST_CALL_EXPR) return false;
+    if (node->child_count < 1 || node->children[0]->type != AST_IDENTIFIER_EXPR)
+        return false;
+    const char* name = node->children[0]->token.text;
+    if (is_special_call_name(name)) return false;
+    int argc = node->child_count - 1;
+    if (argc < 0 || argc > 6) return false;
+    FuncSig* sig = lookup_func_sig(name, argc);
+    if (!sig || sig->param_count != argc) return false;
+    if (ret_struct_for(node->string_value)) return false;
+    for (int i = 0; i < argc; i++) {
+        if (!is_sysv_scalar_type(sig->param_types[i])) return false;
+        if (is_float_expr(node->children[i + 1])) return false;
+        if (is_any_expr(node->children[i + 1])) return false;
+    }
+    return true;
+}
+
+static bool extern_c_call_compatible(ASTNode* node) {
+    if (!node || node->type != AST_CALL_EXPR || node->child_count < 1) return false;
+    if (node->children[0]->type != AST_IDENTIFIER_EXPR) return false;
+    const char* name = node->children[0]->token.text;
+    if (!extern_is_c(name)) return false;
+    int argc = node->child_count - 1;
+    if (argc < 0 || argc > 6) return false;
+    FuncSig* sig = lookup_func_sig(name, argc);
+    if (!sig || sig->param_count != argc) return false;
+    if (ret_struct_for(node->string_value)) return false;
+    for (int i = 0; i < argc; i++) {
+        if (!is_sysv_scalar_type(sig->param_types[i])) return false;
+        if (is_float_expr(node->children[i + 1])) return false;
+        if (is_any_expr(node->children[i + 1])) return false;
+    }
+    return true;
+}
+
+static void scan_sysv_compat(ASTNode* node) {
+    if (!node || !sysv_abi_enabled) return;
+    if (node->type == AST_CALL_EXPR) {
+        bool special = node->children[0] && node->children[0]->type == AST_IDENTIFIER_EXPR &&
+                       is_special_call_name(node->children[0]->token.text);
+        if (node->children[0] && node->children[0]->type == AST_IDENTIFIER_EXPR &&
+            strcmp(node->children[0]->token.text, "fn_addr") == 0)
+            sysv_abi_enabled = false;
+        if (!special && !call_is_sysv_compatible(node)) sysv_abi_enabled = false;
+    }
+    if (node->type == AST_MEMBER_ACCESS && node->token.text &&
+        strcmp(node->token.text, "__method_call") == 0)
+        sysv_abi_enabled = false;
+    for (int i = 0; i < node->child_count; i++)
+        scan_sysv_compat(node->children[i]);
+}
+
 
 static const char* get_var_type_name(const char* name) {
     for (int i = env_count - 1; i >= 0; i--) {
         if (strcmp(env[i].name, name) == 0) return env[i].type_name;
     }
     return NULL;
+}
+
+/* Pointee type of a file-scope pointer.  The parser keeps it in the
+   declaration's string_value; codegen only needs it to pick the width and
+   the float/int load-store form for `*g` and `g[i]`. */
+static const char* static_pointee_type_name(const char* name) {
+    StaticVarEntry* sv = lookup_static_var(name);
+    if (!sv || !sv->decl) return NULL;
+    if (sv->decl->int_value != TOK_KW_PTR &&
+        sv->decl->int_value != TOK_KW_REF &&
+        sv->decl->int_value != TOK_KW_OWN &&
+        sv->decl->int_value != TOK_KW_RAW) return NULL;
+    return sv->decl->string_value;
 }
 
 /* Element width of a pointer expression, in bytes, for `*p` / `p[i]` access.
@@ -1141,7 +1324,15 @@ static int ptr_element_width(ASTNode* node) {
     }
     if (ptr_node->type == AST_IDENTIFIER_EXPR) {
         VarEnv* v = lookup_var_env(ptr_node->token.text);
-        if (!v) return 0;
+        if (!v) {
+            const char* tn = static_pointee_type_name(ptr_node->token.text);
+            if (!tn || !*tn || tn[strlen(tn) - 1] == '*') return 0;
+            if (strcmp(tn, "char") == 0 || strcmp(tn, "byte") == 0 ||
+                strcmp(tn, "bool") == 0) return 1;
+            if (strcmp(tn, "dword") == 0 || strcmp(tn, "float") == 0 ||
+                strcmp(tn, "half") == 0) return 4;
+            return 0;
+        }
         if (v->type == TOK_KW_CHAR || v->type == TOK_KW_BYTE ||
             v->type == TOK_KW_BOOL) return 1;
         if (v->type == TOK_KW_DWORD || v->type == TOK_KW_FLOAT) return 4;
@@ -1161,6 +1352,16 @@ static int ptr_element_width(ASTNode* node) {
         if (ptr_node->int_value == TOK_KW_CHAR || ptr_node->int_value == TOK_KW_BYTE ||
             ptr_node->int_value == TOK_KW_BOOL) return 1;
         if (ptr_node->int_value == TOK_KW_DWORD || ptr_node->int_value == TOK_KW_FLOAT) return 4;
+    } else if (ptr_node->type == AST_MEMBER_ACCESS) {
+        StructField* fld = resolve_member_field(ptr_node);
+        if (fld && fld->type_name) {
+            size_t tn_len = strlen(fld->type_name);
+            if (tn_len > 0 && fld->type_name[tn_len - 1] == '*') return 0;
+            if (strcmp(fld->type_name, "char") == 0 || strcmp(fld->type_name, "byte") == 0 ||
+                strcmp(fld->type_name, "bool") == 0) return 1;
+            if (strcmp(fld->type_name, "dword") == 0 || strcmp(fld->type_name, "float") == 0 ||
+                strcmp(fld->type_name, "half") == 0) return 4;
+        }
     }
     return 0;
 }
@@ -1186,7 +1387,10 @@ static bool deref_is_float(ASTNode* node) {
         operand = operand->children[0];
     if (operand->type == AST_IDENTIFIER_EXPR) {
         VarEnv* v = lookup_var_env(operand->token.text);
-        if (!v) return false;
+        if (!v) {
+            const char* tn = static_pointee_type_name(operand->token.text);
+            return tn && (strcmp(tn, "float") == 0 || strcmp(tn, "half") == 0);
+        }
         if (v->type == TOK_KW_FLOAT || v->type == TOK_KW_HALF) return true;
         if ((v->type == TOK_KW_PTR || v->type == TOK_KW_REF ||
              v->type == TOK_KW_OWN || v->type == TOK_KW_RAW) && v->type_name)
@@ -1215,13 +1419,52 @@ void AsmGen_init(AsmGen* gen, IRProgram* ir) {
     gen->temp_stack_offset = 8;
     gen->float_pool_size = 0;
     gen->is_object_mode = false;
+    gen->is_dynamic_mode = g_dynamic_mode;
     env_count = 0;
     current_stack = LOCALS_BASE;
     static_var_count = 0;
     extern_func_count = 0;
+    dynamic_needed_count = 0;
+    dynamic_import_count = 0;
+    g_pool_start = 0;
+    if (g_dynamic_mode) dynamic_add_needed("libc.so.6");
+    ffi_missing = false;
     func_entry_count = 0;
     active_catch_label[0] = '\0';
     try_counter = 0;
+}
+
+void AsmGen_set_dynamic(bool enabled) {
+    g_dynamic_mode = enabled;
+}
+
+int AsmGen_get_needed_count(void) {
+    return dynamic_needed_count;
+}
+
+const char* AsmGen_get_needed(int index) {
+    if (index < 0 || index >= dynamic_needed_count) return NULL;
+    return dynamic_needed[index];
+}
+
+int AsmGen_get_dynamic_import_count(void) {
+    return dynamic_import_count;
+}
+
+DynamicImport* AsmGen_get_dynamic_imports(void) {
+    return dynamic_imports;
+}
+
+uint32_t AsmGen_get_pool_start(void) {
+    return g_pool_start;
+}
+
+void AsmGen_set_abs_layout(uint64_t base, uint32_t pool_start) {
+    pt_set_abs_base(base, pool_start);
+}
+
+int AsmGen_resolve_patches(AsmGen* gen) {
+    return pt_resolve_patches(gen->cg, gen->pt);
 }
 
 static void emit_prologue(AsmGen* gen) {
@@ -1256,19 +1499,24 @@ static const char* add_string(AsmGen* gen, const char* str, size_t len) {
     return gen->string_table + offset;
 }
 
-static void emit_print_string(AsmGen* gen, const char* str, size_t len) {
+static void emit_print_string_fd(AsmGen* gen, const char* str, size_t len, int fd) {
     char label[32];
     snprintf(label, sizeof(label), ".str%zu", gen->string_table_size);
     add_string(gen, str, len);
-    
+
     cg_emit_mov_reg_imm64(gen->cg, REG_RAX, 1);
-    cg_emit_mov_reg_imm64(gen->cg, REG_RDI, 1);
-    
+    cg_emit_mov_reg_imm64(gen->cg, REG_RDI, (uint64_t)fd);
+
+
     pt_add_patch(gen->pt, cg_get_size(gen->cg) + 3, label, false);
     cg_emit_lea_reg_rip(gen->cg, REG_RSI, 0); 
     
     cg_emit_mov_reg_imm64(gen->cg, REG_RDX, len);
     cg_emit_syscall(gen->cg);
+}
+
+static void emit_print_string(AsmGen* gen, const char* str, size_t len) {
+    emit_print_string_fd(gen, str, len, 1);
 }
 
 static void emit_division_by_zero_guard(AsmGen* gen) {
@@ -1300,6 +1548,7 @@ static void emit_print_string_var(AsmGen* gen) {
     
     int loop_top = cg_get_size(gen->cg);
     
+    ensure_space(gen->cg, 64);
     uint8_t* buf = cg_get_buffer(gen->cg);
     int sz = cg_get_size(gen->cg);
     buf[sz++] = 0x48; buf[sz++] = 0x0F; buf[sz++] = 0xB6; buf[sz++] = 0x0C; buf[sz++] = 0x16;
@@ -2239,6 +2488,368 @@ static void emit_inline_asm(AsmGen *gen, const char *src) {
     free(copy);
 }
 
+static void emit_logic_imm_reg(CodeGen* cg, X64Register dst, uint8_t group, int32_t value) {
+    uint8_t* buf = cg_get_buffer(cg);
+    int sz = cg_get_size(cg);
+    buf[sz++] = 0x48 | (dst >= REG_R8 ? 1 : 0);
+    buf[sz++] = 0x81;
+    buf[sz++] = (uint8_t)(0xC0 | (group << 3) | (dst & 7));
+    memcpy(buf + sz, &value, 4);
+    sz += 4;
+    cg->size = sz;
+}
+
+static void emit_logic_reg(CodeGen* cg, uint8_t opcode, X64Register dst, X64Register src) {
+    uint8_t* buf = cg_get_buffer(cg);
+    int sz = cg_get_size(cg);
+    buf[sz++] = (uint8_t)(0x48 | (src >= REG_R8 ? 4 : 0) | (dst >= REG_R8 ? 1 : 0));
+    buf[sz++] = opcode;
+    buf[sz++] = (uint8_t)(0xC0 | (dst & 7) | ((src & 7) << 3));
+    cg->size = sz;
+}
+
+static void emit_shift_reg(CodeGen* cg, uint8_t modrm_base, X64Register dst) {
+    uint8_t* buf = cg_get_buffer(cg);
+    int sz = cg_get_size(cg);
+    buf[sz++] = (uint8_t)(0x48 | (dst >= REG_R8 ? 1 : 0));
+    buf[sz++] = 0xD3;
+    buf[sz++] = (uint8_t)(modrm_base | (dst & 7));
+    cg->size = sz;
+}
+
+static void emit_setcc_reg(CodeGen* cg, X64Register dst, uint8_t cc) {
+    uint8_t* buf = cg_get_buffer(cg);
+    int sz = cg_get_size(cg);
+    if (dst >= REG_R8) buf[sz++] = 0x41;
+    buf[sz++] = 0x0F;
+    buf[sz++] = cc;
+    buf[sz++] = (uint8_t)(0xC0 | (dst & 7));
+    buf[sz++] = (uint8_t)(0x48 | (dst >= REG_R8 ? 1 : 0));
+    buf[sz++] = 0x0F;
+    buf[sz++] = 0xB6;
+    buf[sz++] = (uint8_t)(0xC0 | (dst & 7));
+    cg->size = sz;
+}
+
+static void emit_mul_const_reg(CodeGen* cg, X64Register dst, int64_t value) {
+    uint8_t* buf;
+    int sz;
+    if (value == 0) {
+        cg_emit_xor_reg_reg(cg, dst, dst);
+        return;
+    }
+    if (value == 1) return;
+    if (value == -1) {
+        buf = cg_get_buffer(cg); sz = cg_get_size(cg);
+        buf[sz++] = (uint8_t)(0x48 | (dst >= REG_R8 ? 1 : 0));
+        buf[sz++] = 0xF7;
+        buf[sz++] = (uint8_t)(0xD8 | (dst & 7));
+        cg->size = sz;
+        return;
+    }
+    if (value > 1 && (value & (value - 1)) == 0) {
+        int shift = 0;
+        while ((1LL << shift) != value) shift++;
+        cg_emit_shl_reg_imm8(cg, dst, (uint8_t)shift);
+        return;
+    }
+    if (value == 3 || value == 5 || value == 9) {
+        int scale = value == 3 ? 1 : (value == 5 ? 2 : 3);
+        buf = cg_get_buffer(cg); sz = cg_get_size(cg);
+        buf[sz++] = (uint8_t)(0x48 | (dst >= REG_R8 ? 7 : 0));
+        buf[sz++] = 0x8D;
+        buf[sz++] = (uint8_t)(0x04 | ((dst & 7) << 3));
+        buf[sz++] = (uint8_t)((scale << 6) | ((dst & 7) << 3) | (dst & 7));
+        cg->size = sz;
+        return;
+    }
+    cg_emit_imul_reg_imm32(cg, dst, dst, (int32_t)value);
+}
+
+static void emit_sar_reg_imm8(CodeGen* cg, X64Register dst, uint8_t value) {
+    uint8_t* buf = cg_get_buffer(cg);
+    int sz = cg_get_size(cg);
+    buf[sz++] = (uint8_t)(0x48 | (dst >= REG_R8 ? 1 : 0));
+    buf[sz++] = 0xC1;
+    buf[sz++] = (uint8_t)(0xF8 | (dst & 7));
+    buf[sz++] = value;
+    cg->size = sz;
+}
+
+static bool emit_integer_immediate_op_reg(AsmGen *gen, TokenType op, int64_t value,
+                                          X64Register dst) {
+    if (value < INT32_MIN || value > INT32_MAX) return false;
+    switch (op) {
+        case TOK_PLUS:
+            cg_emit_add_reg_imm32(gen->cg, dst, (int32_t)value);
+            return true;
+        case TOK_MINUS:
+            cg_emit_sub_reg_imm32(gen->cg, dst, (int32_t)value);
+            return true;
+        case TOK_STAR:
+            emit_mul_const_reg(gen->cg, dst, value);
+            return true;
+        case TOK_SLASH:
+            if (value > 1 && (value & (value - 1)) == 0) {
+                int shift = 0;
+                while ((1LL << shift) != value) shift++;
+                emit_sar_reg_imm8(gen->cg, dst, (uint8_t)shift);
+                return true;
+            }
+            return false;
+        case TOK_BIT_AND:
+            emit_logic_imm_reg(gen->cg, dst, 4, (int32_t)value);
+            return true;
+        case TOK_BIT_OR:
+            emit_logic_imm_reg(gen->cg, dst, 1, (int32_t)value);
+            return true;
+        case TOK_BIT_XOR:
+            emit_logic_imm_reg(gen->cg, dst, 6, (int32_t)value);
+            return true;
+        case TOK_SHL:
+            if (value < 0 || value > 63) return false;
+            cg_emit_shl_reg_imm8(gen->cg, dst, (uint8_t)value);
+            return true;
+        case TOK_SHR:
+            if (value < 0 || value > 63) return false;
+            cg_emit_shr_reg_imm8(gen->cg, dst, (uint8_t)value);
+            return true;
+        case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE:
+        case TOK_EQ: case TOK_NEQ:
+            cg_emit_cmp_reg_imm32(gen->cg, dst, (int32_t)value);
+            emit_setcc_reg(gen->cg, dst, any_int_setcc(op));
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool emit_integer_immediate_op(AsmGen *gen, TokenType op, int64_t value) {
+    return emit_integer_immediate_op_reg(gen, op, value, REG_RAX);
+}
+
+typedef struct {
+    char* name;
+    X64Register reg;
+} PromotedVar;
+
+static PromotedVar promoted_vars[4];
+static int promoted_count = 0;
+
+static uint32_t promoted_reg_mask(void) {
+    uint32_t mask = 0;
+    for (int i = 0; i < promoted_count; i++) mask |= 1u << promoted_vars[i].reg;
+    return mask;
+}
+
+static bool lookup_promoted_reg(const char* name, X64Register* reg) {
+    if (!name) return false;
+    for (int i = 0; i < promoted_count; i++) {
+        if (strcmp(promoted_vars[i].name, name) == 0) {
+            if (reg) *reg = promoted_vars[i].reg;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_promotable_int_var(ASTNode* n) {
+    if (!n || n->type != AST_IDENTIFIER_EXPR) return false;
+    if (lookup_promoted_reg(n->token.text, NULL)) return true;
+    VarEnv* v = lookup_var_env(n->token.text);
+    return v && !v->is_array && !v->is_volatile && !v->type_name &&
+           v->type == TOK_KW_INT;
+}
+
+static bool is_simple_int_expr(ASTNode* n) {
+    if (!n || is_any_expr(n) || is_float_expr(n) || is_string_expr(n)) return false;
+    if (n->type == AST_LITERAL_EXPR)
+        return n->token.type == TOK_INT_LITERAL || n->token.type == TOK_CHAR_LITERAL;
+    if (n->type == NODE_CHAR_LIT || n->type == NODE_BOOL_LIT) return true;
+    if (n->type == AST_IDENTIFIER_EXPR) return is_promotable_int_var(n);
+    if (n->type != AST_BINARY_EXPR || n->child_count != 2) return false;
+    switch (n->token.type) {
+        case TOK_PLUS: case TOK_MINUS: case TOK_STAR:
+        case TOK_BIT_AND: case TOK_BIT_OR: case TOK_BIT_XOR:
+        case TOK_EQ: case TOK_NEQ: case TOK_LT: case TOK_LE:
+        case TOK_GT: case TOK_GE: case TOK_SHL: case TOK_SHR: break;
+        default: return false;
+    }
+    if (n->token.type == TOK_SHL || n->token.type == TOK_SHR) {
+        ASTNode* rhs = n->children[1];
+        if (!(rhs && rhs->type == AST_LITERAL_EXPR &&
+              rhs->token.type == TOK_INT_LITERAL &&
+              rhs->int_value >= 0 && rhs->int_value <= 63)) return false;
+    }
+    return is_simple_int_expr(n->children[0]) && is_simple_int_expr(n->children[1]);
+}
+
+static X64Register pick_int_scratch(uint32_t busy) {
+    static const X64Register pool[] = {
+        REG_R11, REG_RAX, REG_RCX, REG_RDX, REG_RSI, REG_RDI,
+        REG_R8, REG_R9, REG_R10
+    };
+    for (size_t i = 0; i < sizeof(pool) / sizeof(pool[0]); i++) {
+        if (!(busy & (1u << pool[i]))) return pool[i];
+    }
+    return REG_RAX;
+}
+
+static void emit_int_binop_reg(CodeGen* cg, TokenType op, X64Register dst, X64Register src) {
+    switch (op) {
+        case TOK_PLUS: cg_emit_add_reg_reg(cg, dst, src); break;
+        case TOK_MINUS: cg_emit_sub_reg_reg(cg, dst, src); break;
+        case TOK_STAR: cg_emit_imul_reg_reg(cg, dst, src); break;
+        case TOK_BIT_AND: emit_logic_reg(cg, 0x21, dst, src); break;
+        case TOK_BIT_OR: emit_logic_reg(cg, 0x09, dst, src); break;
+        case TOK_BIT_XOR: emit_logic_reg(cg, 0x31, dst, src); break;
+        case TOK_SHL: emit_shift_reg(cg, 0xE0, dst); break;
+        case TOK_SHR: emit_shift_reg(cg, 0xE8, dst); break;
+        case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE:
+        case TOK_EQ: case TOK_NEQ:
+            cg_emit_cmp_reg_reg(cg, dst, src);
+            emit_setcc_reg(cg, dst, any_int_setcc(op));
+            break;
+        default: break;
+    }
+}
+
+static void emit_simple_int_expr_reg(AsmGen* gen, ASTNode* n, X64Register dst,
+                                     uint32_t busy) {
+    if (!n) return;
+    busy |= 1u << dst;
+    if (n->type == AST_LITERAL_EXPR || n->type == NODE_CHAR_LIT ||
+        n->type == NODE_BOOL_LIT) {
+        uint64_t imm = (n->type == NODE_CHAR_LIT)
+            ? (uint64_t)(int)n->char_value
+            : (uint64_t)n->int_value;
+        cg_emit_mov_reg_imm64(gen->cg, dst, imm);
+        return;
+    }
+    if (n->type == AST_IDENTIFIER_EXPR) {
+        X64Register preg;
+        if (lookup_promoted_reg(n->token.text, &preg)) {
+            if (preg != dst) cg_emit_mov_reg_reg(gen->cg, dst, preg);
+            return;
+        }
+        VarEnv* v = lookup_var_env(n->token.text);
+        if (v) {
+            if (v->type == TOK_KW_BYTE || v->type == TOK_KW_CHAR || v->type == TOK_KW_BOOL)
+                cg_emit_movzx_byte(gen->cg, dst, REG_RBP, v->offset);
+            else if (v->type == TOK_KW_WORD)
+                cg_emit_movzx_word(gen->cg, dst, REG_RBP, v->offset);
+            else if (v->type == TOK_KW_DWORD)
+                cg_emit_movsxd_reg_mem(gen->cg, dst, REG_RBP, v->offset);
+            else
+                cg_emit_mov_reg_mem(gen->cg, dst, REG_RBP, v->offset);
+        } else {
+            cg_emit_mov_reg_imm64(gen->cg, dst, 0);
+        }
+        return;
+    }
+    if (n->type != AST_BINARY_EXPR || n->child_count != 2) return;
+    ASTNode* rhs = n->children[1];
+    bool rhs_const = rhs && rhs->type == AST_LITERAL_EXPR &&
+                     rhs->token.type == TOK_INT_LITERAL;
+    emit_simple_int_expr_reg(gen, n->children[0], dst, busy);
+    if (rhs_const && emit_integer_immediate_op_reg(gen, n->token.type,
+                                                   rhs->int_value, dst)) return;
+    X64Register scratch = pick_int_scratch(busy);
+    emit_simple_int_expr_reg(gen, rhs, scratch, busy);
+    emit_int_binop_reg(gen->cg, n->token.type, dst, scratch);
+}
+
+static bool is_simple_int_cmp(ASTNode* n) {
+    if (!n || n->type != AST_BINARY_EXPR || n->child_count != 2) return false;
+    switch (n->token.type) {
+        case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE:
+        case TOK_EQ: case TOK_NEQ: break;
+        default: return false;
+    }
+    return is_simple_int_expr(n->children[0]) && is_simple_int_expr(n->children[1]);
+}
+
+static bool collect_loop_vars(ASTNode* n, X64Register regs[4], int* count) {
+    if (!n) return true;
+    if (n->type == AST_IDENTIFIER_EXPR) {
+        if (!is_promotable_int_var(n)) return false;
+        for (int i = 0; i < *count; i++) {
+            if (strcmp(promoted_vars[i].name, n->token.text) == 0) return true;
+        }
+        if (*count >= 4) return false;
+        regs[*count] = REG_R8 + *count;
+        promoted_vars[*count].name = strdup(n->token.text);
+        promoted_vars[*count].reg = regs[*count];
+        (*count)++;
+        return true;
+    }
+    for (int i = 0; i < n->child_count; i++) {
+        if (!collect_loop_vars(n->children[i], regs, count)) return false;
+    }
+    return true;
+}
+
+static bool try_promote_loop(AsmGen* gen, ASTNode* cond, ASTNode* body,
+                             X64Register regs[4], int* count, int* saved_count) {
+    *count = 0;
+    *saved_count = promoted_count;
+    if (!is_simple_int_cmp(cond) || !body || body->type != AST_BLOCK) return false;
+    for (int i = 0; i < body->child_count; i++) {
+        ASTNode* stmt = body->children[i];
+        if (stmt && stmt->type == AST_EXPR_STMT && stmt->child_count > 0)
+            stmt = stmt->children[0];
+        if (!stmt || stmt->type != AST_BINARY_EXPR ||
+            stmt->token.type != TOK_ASSIGN || stmt->child_count != 2 ||
+            !is_promotable_int_var(stmt->children[0]) ||
+            !is_simple_int_expr(stmt->children[1])) return false;
+    }
+    promoted_count = 0;
+    if (!collect_loop_vars(cond, regs, count) ||
+        !collect_loop_vars(body, regs, count)) {
+        promoted_count = *saved_count;
+        return false;
+    }
+    promoted_count = *count;
+    for (int i = 0; i < *count; i++) {
+        VarEnv* v = lookup_var_env(promoted_vars[i].name);
+        cg_emit_mov_reg_mem(gen->cg, promoted_vars[i].reg, REG_RBP, v->offset);
+    }
+    return true;
+}
+
+static void store_promoted_loop(AsmGen* gen, int count) {
+    for (int i = 0; i < count; i++) {
+        VarEnv* v = lookup_var_env(promoted_vars[i].name);
+        cg_emit_mov_mem_reg(gen->cg, REG_RBP, v->offset, promoted_vars[i].reg);
+        free(promoted_vars[i].name);
+        promoted_vars[i].name = NULL;
+    }
+    promoted_count = 0;
+}
+
+static void emit_promoted_loop_condition(AsmGen* gen, ASTNode* cond) {
+    uint32_t busy = promoted_reg_mask();
+    emit_simple_int_expr_reg(gen, cond->children[0], REG_RAX, busy | (1u << REG_RCX));
+    emit_simple_int_expr_reg(gen, cond->children[1], REG_RCX, busy | (1u << REG_RAX));
+    cg_emit_cmp_reg_reg(gen->cg, REG_RAX, REG_RCX);
+}
+
+static void emit_reverse_cond_jump(AsmGen* gen, TokenType op, int patch_pos, int target) {
+    uint8_t opcode[2];
+    if      (op == TOK_LT)  { opcode[0] = 0x0F; opcode[1] = 0x8D; }
+    else if (op == TOK_LE)  { opcode[0] = 0x0F; opcode[1] = 0x8F; }
+    else if (op == TOK_GT)  { opcode[0] = 0x0F; opcode[1] = 0x8E; }
+    else if (op == TOK_GE)  { opcode[0] = 0x0F; opcode[1] = 0x8C; }
+    else if (op == TOK_EQ)  { opcode[0] = 0x0F; opcode[1] = 0x85; }
+    else                    { opcode[0] = 0x0F; opcode[1] = 0x84; }
+    int32_t rel = (int32_t)((size_t)target - (size_t)(patch_pos + 6));
+    uint8_t* buf = cg_get_buffer(gen->cg);
+    buf[patch_pos] = opcode[0];
+    buf[patch_pos + 1] = opcode[1];
+    for (int i = 0; i < 4; i++)
+        buf[patch_pos + 2 + i] = (uint8_t)((rel >> (i * 8)) & 0xFF);
+}
+
 static void generate_from_ast(AsmGen* gen, ASTNode* node) {
     if (!node) return;
     
@@ -2250,6 +2861,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                    envp right after it. Magnetar passes function arguments on the
                    stack (the callee reads them at rbp+16, rbp+24, ...), so the
                    entry must push them in reverse order before calling main. */
+                ensure_space(gen->cg, 64);
                 uint8_t* b = cg_get_buffer(gen->cg);
                 int sz = cg_get_size(gen->cg);
                 b[sz++] = 0x48; b[sz++] = 0x8B; b[sz++] = 0x3C; b[sz++] = 0x24;       // mov rdi, [rsp]
@@ -2261,16 +2873,37 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                 b[sz++] = 0x48; b[sz++] = 0x01; b[sz++] = 0xC2;                     // add rdx, rax  (envp)
                 b[sz++] = 0x48; b[sz++] = 0x83; b[sz++] = 0xE4; b[sz++] = 0xF0;     // and rsp, -16
                 b[sz++] = 0x31; b[sz++] = 0xED;                                     // xor ebp, ebp
-                b[sz++] = 0x52;                                                     // push rdx (envp)
-                b[sz++] = 0x56;                                                     // push rsi (argv)
-                b[sz++] = 0x57;                                                     // push rdi (argc)
+                if (!sysv_abi_enabled) {
+                    b[sz++] = 0x52;                                                 // push rdx (envp)
+                    b[sz++] = 0x56;                                                 // push rsi (argv)
+                    b[sz++] = 0x57;                                                 // push rdi (argc)
+                }
+                gen->cg->size = sz;
+                for (int i = 0; i < node->child_count; i++) {
+                    ASTNode* ch = node->children[i];
+                    if (ch && ch->type == AST_VAR_DECL && ch->bool_value) {
+                        register_static_var(ch);
+                        emit_global_runtime_init(gen, ch);
+                    }
+                }
+                ensure_space(gen->cg, 32);
+                b = cg_get_buffer(gen->cg);
+                sz = cg_get_size(gen->cg);
                 b[sz++] = 0xE8;                                                     // call main
                 b[sz++] = 0; b[sz++] = 0; b[sz++] = 0; b[sz++] = 0;
                 call_main_pos = sz - 4;
-                b[sz++] = 0x48; b[sz++] = 0x83; b[sz++] = 0xC4; b[sz++] = 0x18;     // add rsp, 24
+                if (!sysv_abi_enabled) {
+                    b[sz++] = 0x48; b[sz++] = 0x83; b[sz++] = 0xC4; b[sz++] = 0x18; // add rsp, 24
+                }
                 b[sz++] = 0x89; b[sz++] = 0xC7;                                     // mov edi, eax
-                b[sz++] = 0xB8; b[sz++] = 0xE7; b[sz++] = 0x00; b[sz++] = 0x00; b[sz++] = 0x00; // mov eax, 231
-                b[sz++] = 0x0F; b[sz++] = 0x05;                                     // syscall
+                if (gen->is_dynamic_mode) {
+                    pt_add_patch(gen->pt, sz + 1, "__dynamic_exit", false);
+                    b[sz++] = 0xE8;
+                    b[sz++] = 0; b[sz++] = 0; b[sz++] = 0; b[sz++] = 0;
+                } else {
+                    b[sz++] = 0xB8; b[sz++] = 0xE7; b[sz++] = 0x00; b[sz++] = 0x00; b[sz++] = 0x00; // mov eax, 231
+                    b[sz++] = 0x0F; b[sz++] = 0x05;                                 // syscall
+                }
                 gen->cg->size = sz;
             }
             
@@ -2307,8 +2940,12 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
         case AST_FUNC_DECL: {
             if ((node->int_value & 0xFF) == 1) {
                 if (extern_func_count < MAX_EXTERN_FUNCS) {
-                    extern_funcs[extern_func_count].name = strdup(node->token.text);
-                    extern_func_count++;
+                    ExternFunc* fn = &extern_funcs[extern_func_count++];
+                    fn->name = strdup(node->token.text ? node->token.text : "unknown");
+                    fn->symbol = node->ffi_symbol ? strdup(node->ffi_symbol) : NULL;
+                    fn->library = node->ffi_library ? strdup(node->ffi_library) : NULL;
+                    fn->abi = node->ffi_abi;
+                    if (g_dynamic_mode) dynamic_add_needed(fn->library);
                 }
                 break;
             }
@@ -2343,6 +2980,12 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
             }
             
             emit_prologue(gen);
+
+            if (sysv_abi_enabled && node->child_count > 1) {
+                int param_count = node->child_count - 1;
+                for (int i = 0; i < param_count && i < 6; i++)
+                    cg_emit_mov_mem_reg(gen->cg, REG_RBP, 16 + 8 * i, sysv_arg_regs[i]);
+            }
             
             int saved_env_count = env_count;
             int saved_stack = current_stack;
@@ -2476,9 +3119,11 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                     cg_emit_mov_mem_reg(gen->cg, REG_RAX, off, REG_RCX);
                 }
             }
+            cg_emit_push_reg(gen->cg, REG_RAX);
             for (int i = active_defer_count - 1; i >= 0; i--) {
                 generate_from_ast(gen, active_defers[i]);
             }
+            cg_emit_pop_reg(gen->cg, REG_RAX);
             emit_epilogue(gen);
             break;
         }
@@ -2486,29 +3131,8 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
         case AST_VAR_DECL: {
             temp_reset(gen);
             if (node->bool_value) {
-                char label[64];
-                snprintf(label, sizeof(label), ".static_var_%d", static_var_count);
-                if (static_var_count < 2048) {
-                    StaticVarEntry* sv = &static_vars[static_var_count++];
-                    sv->var_name = strdup(node->token.text);
-                    sv->label_name = strdup(label);
-                    sv->type = node->int_value;
-                    sv->initial_value = 0;
-                    sv->initial_float = 0.0f;
-                    sv->is_volatile = node->is_volatile;
-                    
-                    if (node->child_count > 0) {
-                        ASTNode* init = node->children[0];
-                        if (init->type == AST_LITERAL_EXPR) {
-                            sv->initial_value = init->int_value;
-                        } else if (init->type == NODE_FLOAT_LIT) {
-                            sv->initial_float = init->float_value;
-                        }
-                    }
-                }
-                add_var(node->token.text, 0, node->int_value, node->string_value);
-                if (env_count > 0)
-                    env[env_count - 1].is_volatile = node->is_volatile;
+                register_static_var(node);
+                break;
             } else {
                 int alloc_size = 8;
                 bool is_array = false;
@@ -2525,7 +3149,10 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                         array_size = node->children[0]->int_value;
                     }
                     TokenType elem_t = (TokenType)node->char_value;
-                    alloc_size = (elem_t == TOK_KW_ANY ? 16 : 8) * array_size;
+                    int elem_w = (elem_t == TOK_KW_ANY) ? 16 :
+                                 ((elem_t == TOK_KW_FLOAT || elem_t == TOK_KW_HALF) ? 4 : 8);
+                    alloc_size = ((elem_w * array_size) + 7) & ~7;
+                    if (alloc_size < 8) alloc_size = 8;
                 } else if (node->int_value == TOK_KW_ANY) {
                     alloc_size = 16;
                 } else if (node->int_value == TOK_KW_DYN) {
@@ -2656,7 +3283,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                         TokenType elem_t = (TokenType)node->char_value;
                         bool elem_is_float = (elem_t == TOK_KW_FLOAT || elem_t == TOK_KW_HALF);
                         bool elem_is_any = (elem_t == TOK_KW_ANY);
-                        int elem_stride = elem_is_any ? 16 : 8;
+                        int elem_stride = elem_is_any ? 16 : (elem_is_float ? 4 : 8);
                         for (int i = 0; i < init->child_count && i < array_size; i++) {
                             ASTNode* elem = init->children[i];
                             if (elem_is_any) {
@@ -2948,12 +3575,20 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
             if (sv) {
                 cg_emit_lea_reg_rip(gen->cg, REG_RAX, 0);
                 pt_add_patch(gen->pt, cg_get_size(gen->cg) - 4, sv->label_name, false);
-                if (sv->type == TOK_KW_FLOAT) {
+                if (sv->is_array || sv->is_struct) {
+                    /* Arrays and aggregates decay to their address, matching
+                       the local-variable path used for `fixed`/struct locals. */
+                } else if (sv->type == TOK_KW_FLOAT) {
                     cg_emit_movss_xmm_mem(gen->cg, REG_XMM0, REG_RAX, 0);
                 } else {
                     cg_emit_mov_reg_mem(gen->cg, REG_RAX, REG_RAX, 0);
                 }
             } else {
+                X64Register preg;
+                if (lookup_promoted_reg(node->token.text, &preg)) {
+                    if (preg != REG_RAX) cg_emit_mov_reg_reg(gen->cg, REG_RAX, preg);
+                    break;
+                }
                 VarEnv* var_env = lookup_var_env(node->token.text);
                 if (var_env) {
                     if (var_env->is_array || (var_env->type_name != NULL && var_env->type != TOK_KW_PTR && var_env->type != TOK_KW_REF && var_env->type != TOK_KW_OWN && var_env->type != TOK_KW_RAW && var_env->offset < 16)) {
@@ -3012,6 +3647,35 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                     break;
                 }
                 if (left->type == AST_IDENTIFIER_EXPR) {
+                    X64Register lhs_reg;
+                    if (lookup_promoted_reg(left->token.text, &lhs_reg) &&
+                        node->child_count == 2) {
+                        ASTNode* rhs = node->children[1];
+                        if (rhs && rhs->type == AST_BINARY_EXPR &&
+                            rhs->token.type == TOK_PLUS && rhs->child_count == 2 &&
+                            rhs->children[0]->type == AST_IDENTIFIER_EXPR &&
+                            strcmp(rhs->children[0]->token.text, left->token.text) == 0) {
+                            ASTNode* addend = rhs->children[1];
+                            if (addend && addend->type == AST_LITERAL_EXPR &&
+                                addend->token.type == TOK_INT_LITERAL &&
+                                emit_integer_immediate_op_reg(gen, TOK_PLUS,
+                                                              addend->int_value, lhs_reg))
+                                break;
+                            if (is_simple_int_expr(addend)) {
+                                uint32_t busy = promoted_reg_mask();
+                                X64Register scratch = pick_int_scratch(busy);
+                                emit_simple_int_expr_reg(gen, addend, scratch, busy);
+                                cg_emit_add_reg_reg(gen->cg, lhs_reg, scratch);
+                                break;
+                            }
+                        }
+                        if (is_simple_int_expr(rhs)) {
+                            X64Register scratch = pick_int_scratch(promoted_reg_mask());
+                            emit_simple_int_expr_reg(gen, rhs, scratch, promoted_reg_mask());
+                            cg_emit_mov_reg_reg(gen->cg, lhs_reg, scratch);
+                            break;
+                        }
+                    }
                     VarEnv* dst_env = lookup_var_env(left->token.text);
                     /* Assigning one struct to another copies the whole
                        layout; storing the address of the source instead left
@@ -3174,6 +3838,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                         cg_emit_movss_xmm_mem(gen->cg, REG_XMM0, REG_RSP, 0);
                         cg_emit_add_reg_imm32(gen->cg, REG_RSP, 16);
                         // movss [rax + offset], xmm0
+                        ensure_space(gen->cg, 64);
                         uint8_t* buf = cg_get_buffer(gen->cg);
                         int sz = cg_get_size(gen->cg);
                         buf[sz++] = 0xF3; buf[sz++] = 0x0F; buf[sz++] = 0x11; // movss [mem], xmm0
@@ -3251,6 +3916,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                     cg_emit_add_reg_imm32(gen->cg, REG_RSP, 16);
                     /* map strcmp result to boolean 0/1 */
                     cg_emit_test_reg_reg(gen->cg, REG_RAX, REG_RAX);
+                    ensure_space(gen->cg, 64);
                     uint8_t* buf = cg_get_buffer(gen->cg);
                     int sz = cg_get_size(gen->cg);
                     buf[sz++] = 0x0F;
@@ -3332,27 +3998,26 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
             ASTNode* rhs_node = node->child_count > 1 ? node->children[1] : NULL;
             bool rhs_const_int = !is_float && rhs_node &&
                 rhs_node->type == AST_LITERAL_EXPR &&
-                rhs_node->token.type == TOK_INT_LITERAL &&
-                rhs_node->token.text;
-            int64_t rhs_const_value = 0;
-            if (rhs_const_int) {
-                char* end = NULL;
-                rhs_const_value = strtoll(rhs_node->token.text, &end, 10);
-                if (end == rhs_node->token.text || *end != '\0')
-                    rhs_const_int = false;
-            }
+                rhs_node->token.type == TOK_INT_LITERAL;
+            int64_t rhs_const_value = rhs_const_int ? rhs_node->int_value : 0;
+            bool rhs_simple = !rhs_const_int && rhs_node && is_simple_int_expr(rhs_node);
 
             generate_from_ast(gen, node->children[0]);
             if (is_float) {
                 if (!lhs_float) cg_emit_cvtsi2ss_xmm_reg(gen->cg, REG_XMM0, REG_RAX);
                 cg_emit_sub_reg_imm32(gen->cg, REG_RSP, 16);
                 cg_emit_movss_mem_xmm(gen->cg, REG_RSP, 0, REG_XMM0);
-            } else if (!rhs_const_int) {
+            } else if (!rhs_const_int && !rhs_simple) {
                 cg_emit_push_reg(gen->cg, REG_RAX);
             }
             
             if (rhs_const_int) {
+                if (emit_integer_immediate_op(gen, node->token.type, rhs_const_value))
+                    break;
                 cg_emit_mov_reg_imm64(gen->cg, REG_RCX, (uint64_t)rhs_const_value);
+            } else if (rhs_simple) {
+                emit_simple_int_expr_reg(gen, rhs_node, REG_RCX,
+                                         promoted_reg_mask() | (1u << REG_RAX));
             } else {
                 generate_from_ast(gen, node->children[1]);
             }
@@ -3376,6 +4041,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                 else if (node->token.type == TOK_LT || node->token.type == TOK_LE ||
                          node->token.type == TOK_GT || node->token.type == TOK_GE ||
                          node->token.type == TOK_EQ || node->token.type == TOK_NEQ) {
+                    ensure_space(gen->cg, 64);
                     uint8_t* buf = cg_get_buffer(gen->cg);
                     int sz = cg_get_size(gen->cg);
                     // ucomiss xmm0, xmm1
@@ -3394,7 +4060,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                     gen->cg->size = sz;
                 }
             } else {
-                if (!rhs_const_int) {
+                if (!rhs_const_int && !rhs_simple) {
                     cg_emit_mov_reg_reg(gen->cg, REG_RCX, REG_RAX);
                     cg_emit_pop_reg(gen->cg, REG_RAX);
                 }
@@ -3422,30 +4088,35 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                     cg_emit_mov_reg_reg(gen->cg, REG_RAX, REG_RDX);
                 }
                 else if (node->token.type == TOK_BIT_AND) {
+                    ensure_space(gen->cg, 64);
                     uint8_t* buf = cg_get_buffer(gen->cg);
                     int sz = cg_get_size(gen->cg);
                     buf[sz++] = 0x48; buf[sz++] = 0x21; buf[sz++] = 0xC8; // and rax, rcx
                     gen->cg->size = sz;
                 }
                 else if (node->token.type == TOK_BIT_OR) {
+                    ensure_space(gen->cg, 64);
                     uint8_t* buf = cg_get_buffer(gen->cg);
                     int sz = cg_get_size(gen->cg);
                     buf[sz++] = 0x48; buf[sz++] = 0x09; buf[sz++] = 0xC8; // or rax, rcx
                     gen->cg->size = sz;
                 }
                 else if (node->token.type == TOK_BIT_XOR) {
+                    ensure_space(gen->cg, 64);
                     uint8_t* buf = cg_get_buffer(gen->cg);
                     int sz = cg_get_size(gen->cg);
                     buf[sz++] = 0x48; buf[sz++] = 0x31; buf[sz++] = 0xC8; // xor rax, rcx
                     gen->cg->size = sz;
                 }
                 else if (node->token.type == TOK_SHL) {
+                    ensure_space(gen->cg, 64);
                     uint8_t* buf = cg_get_buffer(gen->cg);
                     int sz = cg_get_size(gen->cg);
                     buf[sz++] = 0x48; buf[sz++] = 0xD3; buf[sz++] = 0xE0; // shl rax, cl
                     gen->cg->size = sz;
                 }
                 else if (node->token.type == TOK_SHR) {
+                    ensure_space(gen->cg, 64);
                     uint8_t* buf = cg_get_buffer(gen->cg);
                     int sz = cg_get_size(gen->cg);
                     buf[sz++] = 0x48; buf[sz++] = 0xD3; buf[sz++] = 0xE8; // shr rax, cl
@@ -3456,6 +4127,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                          node->token.type == TOK_GT || node->token.type == TOK_GE ||
                          node->token.type == TOK_EQ || node->token.type == TOK_NEQ) {
                     cg_emit_cmp_reg_reg(gen->cg, REG_RAX, REG_RCX);
+                    ensure_space(gen->cg, 64);
                     uint8_t* buf = cg_get_buffer(gen->cg);
                     int sz = cg_get_size(gen->cg);
                     buf[sz++] = 0x0F;
@@ -3538,15 +4210,64 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                 }
                 break;
             }
+            if (func_name->type == AST_IDENTIFIER_EXPR && strcmp(func_name->token.text, "rand_float") == 0) {
+                /* Real float in [0,1): xorshift64* seeded from rdtsc, (r>>40)*2^-24. */
+                ensure_space(gen->cg, 64);
+                uint8_t* buf = cg_get_buffer(gen->cg);
+                int sz = cg_get_size(gen->cg);
+                buf[sz++] = 0x0F; buf[sz++] = 0x31; /* rdtsc */
+                buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE2; buf[sz++] = 0x20; /* shl rdx,32 */
+                buf[sz++] = 0x48; buf[sz++] = 0x09; buf[sz++] = 0xD0; /* or rax,rdx */
+                buf[sz++] = 0x48; buf[sz++] = 0xB9; { uint64_t c=0x9E3779B97F4A7C15ULL; for(int i=0;i<8;i++) buf[sz++]=(uint8_t)(c>>(i*8)); }
+                buf[sz++] = 0x48; buf[sz++] = 0x31; buf[sz++] = 0xC8; /* xor rax,rcx */
+                buf[sz++] = 0x48; buf[sz++] = 0x89; buf[sz++] = 0xC2; /* mov rdx,rax */
+                buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE2; buf[sz++] = 0x0D; buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xD0; /* xorshift13 */
+                buf[sz++] = 0x48; buf[sz++] = 0x89; buf[sz++] = 0xC2;
+                buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xEA; buf[sz++] = 0x07; buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xD0; /* xorshift7 */
+                buf[sz++] = 0x48; buf[sz++] = 0x89; buf[sz++] = 0xC2;
+                buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE2; buf[sz++] = 0x11; buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xD0; /* xorshift17 */
+                buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE8; buf[sz++] = 0x28; /* shr rax,40 */
+                buf[sz++] = 0xF3; buf[sz++] = 0x48; buf[sz++] = 0x0F; buf[sz++] = 0x2A; buf[sz++] = 0xC0; /* cvtsi2ss xmm0,rax */
+                buf[sz++] = 0xB8; { uint32_t f=0x33800000; for(int i=0;i<4;i++) buf[sz++]=(uint8_t)(f>>(i*8)); } /* 1/2^24 */
+                buf[sz++] = 0x66; buf[sz++] = 0x0F; buf[sz++] = 0x6E; buf[sz++] = 0xC8; /* movd xmm1,eax */
+                buf[sz++] = 0xF3; buf[sz++] = 0x0F; buf[sz++] = 0x59; buf[sz++] = 0xC1; /* mulss xmm0,xmm1 */
+                gen->cg->size = sz;
+                break;
+            }
+            if (func_name->type == AST_IDENTIFIER_EXPR && strcmp(func_name->token.text, "rand_int") == 0) {
+                ensure_space(gen->cg, 64);
+                uint8_t* buf = cg_get_buffer(gen->cg);
+                int sz = cg_get_size(gen->cg);
+                buf[sz++] = 0x0F; buf[sz++] = 0x31;
+                buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE2; buf[sz++] = 0x20;
+                buf[sz++] = 0x48; buf[sz++] = 0x09; buf[sz++] = 0xD0;
+                buf[sz++] = 0x48; buf[sz++] = 0xB9; { uint64_t c=0x9E3779B97F4A7C15ULL; for(int i=0;i<8;i++) buf[sz++]=(uint8_t)(c>>(i*8)); }
+                buf[sz++] = 0x48; buf[sz++] = 0x31; buf[sz++] = 0xC8;
+                buf[sz++] = 0x48; buf[sz++] = 0x89; buf[sz++] = 0xC2;
+                buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE2; buf[sz++] = 0x0D; buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xD0;
+                buf[sz++] = 0x48; buf[sz++] = 0x89; buf[sz++] = 0xC2;
+                buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xEA; buf[sz++] = 0x07; buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xD0;
+                buf[sz++] = 0x48; buf[sz++] = 0x89; buf[sz++] = 0xC2;
+                buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE2; buf[sz++] = 0x11; buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xD0;
+                buf[sz++] = 0x48; buf[sz++] = 0xB9; { uint64_t c=0xBF58476D1CE4E5B9ULL; for(int i=0;i<8;i++) buf[sz++]=(uint8_t)(c>>(i*8)); }
+                buf[sz++] = 0x48; buf[sz++] = 0x0F; buf[sz++] = 0xAF; buf[sz++] = 0xC1;
+                gen->cg->size = sz;
+                break;
+            }
             if (func_name->type == AST_IDENTIFIER_EXPR && strcmp(func_name->token.text, "len") == 0) {
                 if (node->child_count >= 2) {
                     ASTNode* arg = node->children[1];
                     generate_from_ast(gen, arg); // RAX = pointer to string
-                    /* strlen inline: rdi = str, rcx = count */
+                    /* strlen inline: rdi = str, rcx = count; null -> 0 */
                     cg_emit_mov_reg_reg(gen->cg, REG_RDI, REG_RAX);
                     cg_emit_xor_reg_reg(gen->cg, REG_RCX, REG_RCX);
+                    /* test rdi, rdi; je done */
+                    cg_emit_byte(gen->cg, 0x48); cg_emit_byte(gen->cg, 0x85); cg_emit_byte(gen->cg, 0xFF);
+                    cg_emit_byte(gen->cg, 0x74); cg_emit_byte(gen->cg, 0);
+                    int je_null = cg_get_size(gen->cg) - 1;
                     int loop = cg_get_size(gen->cg);
                     /* cmp byte [rdi + rcx], 0 */
+                    ensure_space(gen->cg, 16);
                     uint8_t* buf = cg_get_buffer(gen->cg);
                     int sz = cg_get_size(gen->cg);
                     buf[sz++] = 0x80; buf[sz++] = 0x3C; buf[sz++] = 0x0F; buf[sz++] = 0x00;
@@ -3560,6 +4281,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                     int jmp_back = loop - (cg_get_size(gen->cg) + 2);
                     cg_emit_byte(gen->cg, 0xEB); cg_emit_byte(gen->cg, (uint8_t)jmp_back);
                     /* done: mov rax, rcx */
+                    gen->cg->buffer[je_null] = cg_get_size(gen->cg) - je_null - 1;
                     gen->cg->buffer[je_done] = cg_get_size(gen->cg) - je_done - 1;
                     cg_emit_mov_reg_reg(gen->cg, REG_RAX, REG_RCX);
                 } else {
@@ -3642,8 +4364,14 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                         ? lookup_func_sig(func_name->token.text,
                                           node->child_count - 1)
                         : NULL;
+                bool sysv_call = call_is_sysv_compatible(node) || extern_c_call_compatible(node);
                 int any_arg_extra = 0;
                 for (int i = node->child_count - 1; i >= 1; i--) {
+                    if (sysv_call) {
+                        generate_from_ast(gen, node->children[i]);
+                        cg_emit_push_reg(gen->cg, REG_RAX);
+                        continue;
+                    }
                     ASTNode* arg = node->children[i];
                     bool param_is_any =
                         call_sig && (i - 1) < call_sig->param_count &&
@@ -3670,12 +4398,18 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                     generate_from_ast(gen, arg);
                     if (is_float_expr(arg)) {
                         // movq rax, xmm0
+                        ensure_space(gen->cg, 64);
                         uint8_t* buf = cg_get_buffer(gen->cg);
                         int sz = cg_get_size(gen->cg);
                         buf[sz++] = 0x66; buf[sz++] = 0x48; buf[sz++] = 0x0F; buf[sz++] = 0x7E; buf[sz++] = 0xC0;
                         gen->cg->size = sz;
                     }
                     cg_emit_push_reg(gen->cg, REG_RAX);
+                }
+
+                if (sysv_call) {
+                    for (int i = 0; i < node->child_count - 1; i++)
+                        cg_emit_pop_reg(gen->cg, sysv_arg_regs[i]);
                 }
                 
                 char mangled[256] = "";
@@ -3775,6 +4509,10 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                     sret_off = -gen->temp_stack_offset;
                     cg_emit_lea_reg_mem(gen->cg, REG_RAX, REG_RBP, sret_off);
                 }
+                const char* ffi_symbol = extern_symbol_for(mangled);
+                if (ffi_symbol && strcmp(ffi_symbol, mangled) != 0)
+                    snprintf(mangled, sizeof(mangled), "%s", ffi_symbol);
+
                 pt_add_patch(gen->pt, cg_get_size(gen->cg) + 1, mangled, false);
                 cg_emit_call_rel32(gen->cg, 0);
                 if (ret_st) {
@@ -3785,7 +4523,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                 if (func_name->type == AST_MEMBER_ACCESS) {
                     push_count++;
                 }
-                if (push_count > 0 || any_arg_extra > 0) {
+                if (!sysv_call && (push_count > 0 || any_arg_extra > 0)) {
                     cg_emit_add_reg_imm32(gen->cg, REG_RSP,
                                           push_count * 8 + any_arg_extra * 8);
                 }
@@ -3896,6 +4634,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                     cg_emit_lea_reg_mem(gen->cg, REG_RAX, REG_RAX, offset);
                 } else if (field_is_float) {
                     // movss xmm0, [rax + offset]
+                    ensure_space(gen->cg, 64);
                     uint8_t* buf = cg_get_buffer(gen->cg);
                     int sz = cg_get_size(gen->cg);
                     buf[sz++] = 0xF3; buf[sz++] = 0x0F; buf[sz++] = 0x10; // movss xmm0, [mem]
@@ -4058,6 +4797,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                 cg_emit_mov_reg_reg(gen->cg, REG_RDI, REG_RAX);
                 
                 // Emit rep movsb (F3 A4)
+                ensure_space(gen->cg, 64);
                 uint8_t* buf = cg_get_buffer(gen->cg);
                 int sz = cg_get_size(gen->cg);
                 buf[sz++] = 0xF3; buf[sz++] = 0xA4;
@@ -4070,6 +4810,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
             } else if (node->token.type == TOK_NOT) {
                 generate_from_ast(gen, operand);
                 cg_emit_test_reg_reg(gen->cg, REG_RAX, REG_RAX);
+                ensure_space(gen->cg, 64);
                 uint8_t* buf = cg_get_buffer(gen->cg);
                 int sz = cg_get_size(gen->cg);
                 buf[sz++] = 0x0F; buf[sz++] = 0x94; buf[sz++] = 0xC0; // setz al
@@ -4133,23 +4874,44 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                     cg_patch_rel32(gen->cg, jne_patch, body_start);
                     loop_pop_and_patch(gen->cg, continue_target, cg_get_size(gen->cg));
                 } else {
+                    X64Register loop_regs[4];
+                    int promoted_n = 0;
+                    int saved_promoted = 0;
+                    bool promoted = try_promote_loop(gen, node->children[0],
+                                                     node->children[1], loop_regs,
+                                                     &promoted_n, &saved_promoted);
                     int loop_top = cg_get_size(gen->cg);
                     loop_push();
-                    generate_from_ast(gen, node->children[0]); // condition -> RAX
-                    cg_emit_test_reg_reg(gen->cg, REG_RAX, REG_RAX);
-                    cg_emit_je_rel32(gen->cg, 0); // placeholder
-                    int patch_exit = cg_get_size(gen->cg) - 4;
+                    int patch_exit = 0;
+                    if (promoted) {
+                        emit_promoted_loop_condition(gen, node->children[0]);
+                        patch_exit = cg_get_size(gen->cg);
+                        cg_emit_je_rel32(gen->cg, 0);
+                    } else {
+                        generate_from_ast(gen, node->children[0]); // condition -> RAX
+                        cg_emit_test_reg_reg(gen->cg, REG_RAX, REG_RAX);
+                        cg_emit_je_rel32(gen->cg, 0); // placeholder
+                        patch_exit = cg_get_size(gen->cg) - 4;
+                    }
                     generate_from_ast(gen, node->children[1]); // body
                     // jump back to top
                     int back_offset = loop_top - (cg_get_size(gen->cg) + 5);
                     cg_emit_jmp_rel32(gen->cg, (int32_t)back_offset);
 
-                    int32_t exit_offset = cg_get_size(gen->cg) - (patch_exit + 4);
-                    for (int i = 0; i < 4; i++) {
-                        gen->cg->buffer[patch_exit + i] = (uint8_t)((exit_offset >> (i * 8)) & 0xFF);
+                    int exit_target = cg_get_size(gen->cg);
+                    if (promoted) {
+                        emit_reverse_cond_jump(gen, node->children[0]->token.type,
+                                               patch_exit, exit_target);
+                        store_promoted_loop(gen, promoted_n);
+                        promoted_count = saved_promoted;
+                    } else {
+                        int32_t exit_offset = cg_get_size(gen->cg) - (patch_exit + 4);
+                        for (int i = 0; i < 4; i++) {
+                            gen->cg->buffer[patch_exit + i] = (uint8_t)((exit_offset >> (i * 8)) & 0xFF);
+                        }
                     }
                     // `continue` re-tests the condition, `break` leaves after the back-jump
-                    loop_pop_and_patch(gen->cg, loop_top, cg_get_size(gen->cg));
+                    loop_pop_and_patch(gen->cg, loop_top, exit_target);
                 }
             }
             break;
@@ -4335,7 +5097,7 @@ static void generate_from_ast(AsmGen* gen, ASTNode* node) {
                 pt_add_patch(gen->pt, jmp_catch_pos + 1, active_catch_label, false);
             } else {
                 // Unhandled exception: print error and exit!
-                emit_print_string(gen, "Unhandled Exception!\n", 21);
+                emit_print_string_fd(gen, "Unhandled Exception!\n", 21, 2);
                 cg_emit_mov_reg_imm64(gen->cg, REG_RAX, 60); // sys_exit
                 cg_emit_mov_reg_imm64(gen->cg, REG_RDI, 1);
                 cg_emit_syscall(gen->cg);
@@ -4510,6 +5272,16 @@ bool AsmGen_generate(AsmGen* gen) {
         if (inst->op == IR_AST_NODE && inst->ast_node)
             scan_func_sigs(inst->ast_node);
     }
+
+    sysv_abi_enabled = !gen->is_object_mode;
+    FuncSig* entry_sig = lookup_func_sig(entry_func_name, -1);
+    if (entry_sig && !call_is_sysv_compatible_entry_sig(entry_sig))
+        sysv_abi_enabled = false;
+    for (size_t i = 0; i < gen->ir->count && sysv_abi_enabled; i++) {
+        IRInstruction* inst = &gen->ir->instructions[i];
+        if (inst->op == IR_AST_NODE && inst->ast_node)
+            scan_sysv_compat(inst->ast_node);
+    }
     
     for (size_t i = 0; i < gen->ir->count; i++) {
         IRInstruction* inst = &gen->ir->instructions[i];
@@ -4524,9 +5296,37 @@ bool AsmGen_generate(AsmGen* gen) {
     if (!gen->is_object_mode) {
         for (int i = 0; i < extern_func_count; i++) {
             const char* name = extern_funcs[i].name;
-            if (!patch_refers_to(gen, name) || patch_defines(gen, name))
+            const char* symbol = extern_symbol_for(name);
+            if (!patch_refers_to(gen, symbol) || patch_defines(gen, symbol))
                 continue;
-            cg_emit_label(gen->cg, gen->pt, name);
+            if (extern_is_c(name)) {
+                const char* library = extern_library_for(name);
+                if (gen->is_dynamic_mode && library && *library) {
+                    cg_emit_label(gen->cg, gen->pt, symbol);
+                    cg_emit_byte(gen->cg, 0xFF);
+                    cg_emit_byte(gen->cg, 0x25);
+                    uint32_t patch_offset = (uint32_t)cg_get_size(gen->cg);
+                    cg_emit_byte(gen->cg, 0);
+                    cg_emit_byte(gen->cg, 0);
+                    cg_emit_byte(gen->cg, 0);
+                    cg_emit_byte(gen->cg, 0);
+                    dynamic_add_import(symbol, library, patch_offset);
+                    continue;
+                }
+                if (gen->is_dynamic_mode) {
+                    fprintf(stderr,
+                            "[ffi] extern '%s' used with --link requires "
+                            "from \"library\" for symbol '%s'\n", name, symbol);
+                } else {
+                    fprintf(stderr,
+                            "[ffi] unresolved C ABI symbol '%s' from extern '%s'; "
+                            "no safe stub is available\n", symbol, name);
+                }
+                ffi_missing = true;
+                continue;
+            }
+            name = symbol;
+            cg_emit_label(gen->cg, gen->pt, symbol);
         if (strcmp(name, "exit") == 0) {
             cg_emit_push_reg(gen->cg, REG_RBP);
             cg_emit_mov_reg_reg(gen->cg, REG_RBP, REG_RSP);
@@ -4592,27 +5392,59 @@ bool AsmGen_generate(AsmGen* gen) {
             cg_emit_pop_reg(gen->cg, REG_RBP);
             cg_emit_ret(gen->cg);
         } else if (strcmp(name, "rand_int") == 0) {
-            // Native rdtsc entropy
+            // xorshift64* seeded from rdtsc, stateless per-call mix for speed
+            ensure_space(gen->cg, 64);
             uint8_t* buf = cg_get_buffer(gen->cg);
             int sz = cg_get_size(gen->cg);
             buf[sz++] = 0x0F; buf[sz++] = 0x31; // rdtsc
             buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE2; buf[sz++] = 0x20; // shl rdx, 32
             buf[sz++] = 0x48; buf[sz++] = 0x09; buf[sz++] = 0xD0; // or rax, rdx
+            buf[sz++] = 0x48; buf[sz++] = 0xB9; for(int i=0;i<8;i++) buf[sz++] = (uint8_t)((0x9E3779B97F4A7C15ULL>>(i*8))&0xFF); // movabs rcx, const
+            buf[sz++] = 0x48; buf[sz++] = 0x31; buf[sz++] = 0xC8; // xor rax, rcx
+            buf[sz++] = 0x48; buf[sz++] = 0x89; buf[sz++] = 0xC2; // mov rdx, rax
+            buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE2; buf[sz++] = 0x0D; // shl rdx, 13
+            buf[sz++] = 0x48; buf[sz++] = 0x31; buf[sz++] = 0xD0; // xor rax, rdx
+            buf[sz++] = 0x48; buf[sz++] = 0x89; buf[sz++] = 0xC2; // mov rdx, rax
+            buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xEA; buf[sz++] = 0x07; // shr rdx, 7
+            buf[sz++] = 0x48; buf[sz++] = 0x31; buf[sz++] = 0xD0; // xor rax, rdx
+            buf[sz++] = 0x48; buf[sz++] = 0x89; buf[sz++] = 0xC2; // mov rdx, rax
+            buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE2; buf[sz++] = 0x11; // shl rdx, 17
+            buf[sz++] = 0x48; buf[sz++] = 0x31; buf[sz++] = 0xD0; // xor rax, rdx
+            buf[sz++] = 0x48; buf[sz++] = 0xB9; for(int i=0;i<8;i++) buf[sz++] = (uint8_t)((0xBF58476D1CE4E5B9ULL>>(i*8))&0xFF); // movabs rcx, mul
+            buf[sz++] = 0x48; buf[sz++] = 0x0F; buf[sz++] = 0xAF; buf[sz++] = 0xC1; // imul rax, rcx
             gen->cg->size = sz;
             cg_emit_ret(gen->cg);
         } else if (strcmp(name, "rand_float") == 0) {
-            cg_emit_push_reg(gen->cg, REG_RBP);
-            cg_emit_mov_reg_reg(gen->cg, REG_RBP, REG_RSP);
-            cg_emit_mov_reg_imm64(gen->cg, REG_RAX, 0x3F000000);
-            cg_emit_push_reg(gen->cg, REG_RAX);
-            cg_emit_movss_xmm_mem(gen->cg, REG_XMM0, REG_RSP, 0);
-            cg_emit_add_reg_imm32(gen->cg, REG_RSP, 8);
-            cg_emit_pop_reg(gen->cg, REG_RBP);
+            // Real float in [0,1): (rand_u64 >> 40) * (1/2^24)
+            ensure_space(gen->cg, 64);
+            uint8_t* buf = cg_get_buffer(gen->cg);
+            int sz = cg_get_size(gen->cg);
+            buf[sz++] = 0x0F; buf[sz++] = 0x31; // rdtsc
+            buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE2; buf[sz++] = 0x20; // shl rdx, 32
+            buf[sz++] = 0x48; buf[sz++] = 0x09; buf[sz++] = 0xD0; // or rax, rdx
+            buf[sz++] = 0x48; buf[sz++] = 0xB9; for(int i=0;i<8;i++) buf[sz++] = (uint8_t)((0x9E3779B97F4A7C15ULL>>(i*8))&0xFF);
+            buf[sz++] = 0x48; buf[sz++] = 0x31; buf[sz++] = 0xC8; // xor rax, rcx
+            buf[sz++] = 0x48; buf[sz++] = 0x89; buf[sz++] = 0xC2; // mov rdx, rax
+            buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE2; buf[sz++] = 0x0D; // shl rdx,13
+            buf[sz++] = 0x48; buf[sz++] = 0x31; buf[sz++] = 0xD0; // xor rax,rdx
+            buf[sz++] = 0x48; buf[sz++] = 0x89; buf[sz++] = 0xC2;
+            buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xEA; buf[sz++] = 0x07; // shr rdx,7
+            buf[sz++] = 0x48; buf[sz++] = 0x31; buf[sz++] = 0xD0;
+            buf[sz++] = 0x48; buf[sz++] = 0x89; buf[sz++] = 0xC2;
+            buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE2; buf[sz++] = 0x11; // shl rdx,17
+            buf[sz++] = 0x48; buf[sz++] = 0x31; buf[sz++] = 0xD0;
+            buf[sz++] = 0x48; buf[sz++] = 0xC1; buf[sz++] = 0xE8; buf[sz++] = 0x28; // shr rax,40 -> 24 bits
+            buf[sz++] = 0xF3; buf[sz++] = 0x48; buf[sz++] = 0x0F; buf[sz++] = 0x2A; buf[sz++] = 0xC0; // cvtsi2ss xmm0,rax
+            buf[sz++] = 0xB8; uint32_t f=0x33800000; for(int i=0;i<4;i++) buf[sz++] = (uint8_t)((f>>(i*8))&0xFF); // mov eax, 1/2^24
+            buf[sz++] = 0x66; buf[sz++] = 0x0F; buf[sz++] = 0x6E; buf[sz++] = 0xC8; // movd xmm1,eax
+            buf[sz++] = 0xF3; buf[sz++] = 0x0F; buf[sz++] = 0x59; buf[sz++] = 0xC1; // mulss xmm0,xmm1
+            gen->cg->size = sz;
             cg_emit_ret(gen->cg);
         } else if (strcmp(name, "sqrt") == 0) {
             cg_emit_push_reg(gen->cg, REG_RBP);
             cg_emit_mov_reg_reg(gen->cg, REG_RBP, REG_RSP);
             cg_emit_movss_xmm_mem(gen->cg, REG_XMM0, REG_RBP, 16);
+            ensure_space(gen->cg, 64);
             uint8_t* buf = cg_get_buffer(gen->cg);
             int sz = cg_get_size(gen->cg);
             buf[sz++] = 0xF3; buf[sz++] = 0x0F; buf[sz++] = 0x51; buf[sz++] = 0xC0; // sqrtss xmm0, xmm0
@@ -4625,6 +5457,7 @@ bool AsmGen_generate(AsmGen* gen) {
             cg_emit_movss_xmm_mem(gen->cg, REG_XMM0, REG_RBP, 16);
             cg_emit_sub_reg_imm32(gen->cg, REG_RSP, 8);
             cg_emit_movss_mem_xmm(gen->cg, REG_RSP, 0, REG_XMM0);
+            ensure_space(gen->cg, 64);
             uint8_t* buf = cg_get_buffer(gen->cg);
             int sz = cg_get_size(gen->cg);
             buf[sz++] = 0xD9; buf[sz++] = 0x04; buf[sz++] = 0x24; // fld dword ptr [rsp]
@@ -4641,6 +5474,7 @@ bool AsmGen_generate(AsmGen* gen) {
             cg_emit_movss_xmm_mem(gen->cg, REG_XMM0, REG_RBP, 16);
             cg_emit_sub_reg_imm32(gen->cg, REG_RSP, 8);
             cg_emit_movss_mem_xmm(gen->cg, REG_RSP, 0, REG_XMM0);
+            ensure_space(gen->cg, 64);
             uint8_t* buf = cg_get_buffer(gen->cg);
             int sz = cg_get_size(gen->cg);
             buf[sz++] = 0xD9; buf[sz++] = 0x04; buf[sz++] = 0x24; // fld dword ptr [rsp]
@@ -4657,12 +5491,14 @@ bool AsmGen_generate(AsmGen* gen) {
             cg_emit_movss_xmm_mem(gen->cg, REG_XMM0, REG_RBP, 16);
             cg_emit_sub_reg_imm32(gen->cg, REG_RSP, 16);
             cg_emit_movss_mem_xmm(gen->cg, REG_RSP, 0, REG_XMM0);
+            cg_emit_movss_mem_xmm(gen->cg, REG_RSP, 4, REG_XMM0); // keep original x
+            ensure_space(gen->cg, 64);
             uint8_t* buf = cg_get_buffer(gen->cg);
             int sz = cg_get_size(gen->cg);
             buf[sz++] = 0xD9; buf[sz++] = 0x04; buf[sz++] = 0x24; // fld dword ptr [rsp]
             buf[sz++] = 0xD9; buf[sz++] = 0xFE;                  // fsin
             buf[sz++] = 0xD9; buf[sz++] = 0x1C; buf[sz++] = 0x24; // fstp dword ptr [rsp]
-            buf[sz++] = 0xD9; buf[sz++] = 0x04; buf[sz++] = 0x24; // fld dword ptr [rsp]
+            buf[sz++] = 0xD9; buf[sz++] = 0x44; buf[sz++] = 0x24; buf[sz++] = 0x04; // fld dword ptr [rsp + 4]
             buf[sz++] = 0xD9; buf[sz++] = 0xFF;                  // fcos
             buf[sz++] = 0xD9; buf[sz++] = 0x54; buf[sz++] = 0x24; buf[sz++] = 0x04; // fstp dword ptr [rsp + 4]
             gen->cg->size = sz;
@@ -4678,6 +5514,7 @@ bool AsmGen_generate(AsmGen* gen) {
             cg_emit_push_reg(gen->cg, REG_RBP);
             cg_emit_mov_reg_reg(gen->cg, REG_RBP, REG_RSP);
             cg_emit_sub_reg_imm32(gen->cg, REG_RSP, 16);
+            ensure_space(gen->cg, 64);
             uint8_t* buf = cg_get_buffer(gen->cg);
             int sz = cg_get_size(gen->cg);
             // mov eax, 0x3FB8AA3B (log2e); mov [rbp-16], eax; fld [rbp-16]
@@ -4711,6 +5548,7 @@ bool AsmGen_generate(AsmGen* gen) {
             cg_emit_push_reg(gen->cg, REG_RBP);
             cg_emit_mov_reg_reg(gen->cg, REG_RBP, REG_RSP);
             cg_emit_sub_reg_imm32(gen->cg, REG_RSP, 16);
+            ensure_space(gen->cg, 64);
             uint8_t* buf = cg_get_buffer(gen->cg);
             int sz = cg_get_size(gen->cg);
             // mov eax, ln(2); mov [rbp-16], eax; fld [rbp-16]
@@ -4731,6 +5569,7 @@ bool AsmGen_generate(AsmGen* gen) {
             cg_emit_push_reg(gen->cg, REG_RBP);
             cg_emit_mov_reg_reg(gen->cg, REG_RBP, REG_RSP);
             cg_emit_sub_reg_imm32(gen->cg, REG_RSP, 16);
+            ensure_space(gen->cg, 64);
             uint8_t* buf = cg_get_buffer(gen->cg);
             int sz = cg_get_size(gen->cg);
             buf[sz++] = 0xD9; buf[sz++] = 0x45; buf[sz++] = 24; // fld dword [rbp+24] (y)
@@ -6500,6 +7339,39 @@ bool AsmGen_generate(AsmGen* gen) {
     cg_emit_ret(gen->cg);
     }
 
+    if (gen->is_dynamic_mode) {
+        cg_emit_label(gen->cg, gen->pt, "__dynamic_exit");
+        cg_emit_byte(gen->cg, 0xFF);
+        cg_emit_byte(gen->cg, 0x25);
+        uint32_t patch_offset = (uint32_t)cg_get_size(gen->cg);
+        cg_emit_byte(gen->cg, 0);
+        cg_emit_byte(gen->cg, 0);
+        cg_emit_byte(gen->cg, 0);
+        cg_emit_byte(gen->cg, 0);
+        dynamic_add_import("exit", "libc.so.6", patch_offset);
+    }
+
+    for (int i = 0; i < static_var_count; i++) {
+        StaticVarEntry* sv = &static_vars[i];
+        ASTNode* decl = sv->decl;
+        if (!decl || decl->int_value != TOK_KW_FIXED ||
+            (TokenType)decl->char_value != TOK_KW_ANY || decl->child_count < 2)
+            continue;
+        ASTNode* init = decl->children[1];
+        if (!init || init->type != AST_STRUCT_LITERAL) continue;
+        for (int j = 0; j < init->child_count && j < 16; j++) {
+            ASTNode* elem = init->children[j];
+            if (!elem || !is_string_expr(elem)) continue;
+            char label[32];
+            snprintf(label, sizeof(label), ".str%zu", gen->string_table_size);
+            const char* text = elem->string_value ? elem->string_value : elem->token.text;
+            add_string(gen, text ? text : "", text ? strlen(text) : 0);
+            sv->elem_string_labels[j] = strdup(label);
+        }
+    }
+
+    g_pool_start = (uint32_t)cg_get_size(gen->cg);
+
     // Dump string table into code section with labels
     size_t offset = 0;
     while (offset < gen->string_table_size) {
@@ -6531,6 +7403,45 @@ bool AsmGen_generate(AsmGen* gen) {
     for (int i = 0; i < static_var_count; i++) {
         StaticVarEntry* sv = &static_vars[i];
         cg_emit_label(gen->cg, gen->pt, sv->label_name);
+        ASTNode* decl = sv->decl;
+        ASTNode* init = (decl && decl->int_value == TOK_KW_FIXED &&
+                         (TokenType)decl->char_value == TOK_KW_ANY &&
+                         decl->child_count > 1) ? decl->children[1] : NULL;
+        if (init && init->type == AST_STRUCT_LITERAL) {
+            int emitted = 0;
+            for (int j = 0; j < init->child_count && j < 16; j++) {
+                ASTNode* elem = init->children[j];
+                int tag = any_tag_for_expr(elem);
+                uint64_t payload = 0;
+                if (tag == ANY_TAG_STRING) {
+                    if (sv->elem_string_labels[j]) {
+                        size_t pos = cg_get_size(gen->cg);
+                        for (int b = 0; b < 8; b++) cg_emit_byte(gen->cg, 0);
+                        char abs_label[256];
+                        snprintf(abs_label, sizeof(abs_label), "@abs:%s",
+                                 sv->elem_string_labels[j]);
+                        pt_add_patch(gen->pt, pos, abs_label, false);
+                    }
+                } else {
+                    if (tag == ANY_TAG_FLOAT) {
+                        float f = (elem->type == NODE_FLOAT_LIT)
+                                      ? elem->float_value : (float)elem->int_value;
+                        uint32_t bits = 0;
+                        memcpy(&bits, &f, 4);
+                        payload = bits;
+                    } else {
+                        payload = (uint64_t)(int64_t)elem->int_value;
+                    }
+                    for (int b = 0; b < 8; b++)
+                        cg_emit_byte(gen->cg, (uint8_t)((payload >> (b * 8)) & 0xFF));
+                }
+                for (int b = 0; b < 8; b++)
+                    cg_emit_byte(gen->cg, (uint8_t)(((uint64_t)tag >> (b * 8)) & 0xFF));
+                emitted += 16;
+            }
+            for (int b = emitted; b < sv->size; b++) cg_emit_byte(gen->cg, 0);
+            continue;
+        }
         uint64_t val = 0;
         if (sv->type == TOK_KW_FLOAT) {
             float fval = sv->initial_float;
@@ -6551,7 +7462,7 @@ bool AsmGen_generate(AsmGen* gen) {
         return false;
     }
 
-    return !entry_func_missing;
+    return !entry_func_missing && !ffi_missing;
 }
 
 uint8_t* AsmGen_get_native_code(AsmGen* gen, size_t* out_size) {
@@ -6569,6 +7480,16 @@ uint8_t* AsmGen_get_data_section(AsmGen* gen, size_t* out_size) {
 
 void AsmGen_free(AsmGen* gen) {
     for (int i=0; i<env_count; i++) free(env[i].name);
+    for (int i = 0; i < extern_func_count; i++) {
+        free(extern_funcs[i].name);
+        free(extern_funcs[i].symbol);
+        free(extern_funcs[i].library);
+    }
+    for (int i = 0; i < dynamic_needed_count; i++) free(dynamic_needed[i]);
+    for (int i = 0; i < dynamic_import_count; i++) {
+        free(dynamic_imports[i].symbol);
+        free(dynamic_imports[i].library);
+    }
     cg_destroy(gen->cg);
     pt_destroy(gen->pt);
     free(gen->string_table);

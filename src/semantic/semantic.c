@@ -30,12 +30,46 @@ static int var_count = 0;
 static int scope_depth = 0;
 static int error_count = 0;
 
+static void check_ffi_decl(ASTNode* node) {
+    if (!node || (node->int_value & 0xFF) != 1) return;
+    if (node->ffi_abi != MAG_ABI_C) return;
+    TokenType ret_type = (TokenType)(node->int_value >> 8);
+    if (ret_type == TOK_KW_FLOAT ||
+        ret_type == TOK_KW_ANY || node->string_value) {
+        diag_report_error(node->token.line, node->token.column,
+                          "C ABI externs cannot return float, any, or struct values yet",
+                          node->token.text,
+                          "Use int, bool, or pointer returns for extern \"c\" functions");
+        error_count++;
+    }
+    int argc = node->child_count;
+    if (argc > 6) {
+        diag_report_error(node->token.line, node->token.column,
+                          "C ABI externs support at most six parameters", NULL,
+                          "Pack extra values into a struct or use the Magnetar ABI");
+        error_count++;
+    }
+    for (int i = 0; i < argc; i++) {
+        TokenType param_type = (TokenType)node->children[i]->int_value;
+        if (param_type == TOK_KW_FLOAT ||
+            param_type == TOK_KW_ANY) {
+            diag_report_error(node->token.line, node->token.column,
+                              "C ABI externs do not support float or any parameters yet",
+                              node->token.text,
+                              "Use integer, bool, char, or pointer parameters");
+            error_count++;
+            break;
+        }
+    }
+}
+
 /* Names the frontend/backend implement without an `extern fn` declaration.
    The authoritative list is the AST plus this small set of intrinsics. */
 static const char* const builtin_names[] = {
     "print", "len", "sizeof", "cast", "typeof", "move", "copy", "borrow",
     "clone", "assert", "exit", "printf", "print_str", "print_int",
-    "print_float", "read_line", "nan", "inf", "this", "self", "super"
+    "print_float", "read_line", "nan", "inf", "this", "self", "super",
+    "rand_int", "rand_float"
 };
 
 static unsigned name_hash(const char* name) {
@@ -114,7 +148,6 @@ static void declare_var(const char* name, int type) {
        redefinition policy for globals. */
     for (int i = var_count - 1; i >= 0 && vars[i].depth == scope_depth; i--) {
         if (strcmp(vars[i].name, name) == 0) {
-            vars[i].type = type;
             return;
         }
     }
@@ -137,9 +170,14 @@ static bool known_name(const char* name) {
            lookup_var(name) >= 0 || is_builtin(name);
 }
 
-static bool is_string_literal(ASTNode* n) {
-    return n && ((n->type == NODE_STRING) ||
-                 (n->type == AST_LITERAL_EXPR && n->token.type == TOK_STRING_LITERAL));
+static bool is_string_expr(ASTNode* n) {
+    if (!n) return false;
+    if ((n->type == NODE_STRING) ||
+        (n->type == AST_LITERAL_EXPR && n->token.type == TOK_STRING_LITERAL))
+        return true;
+    if ((n->type == AST_IDENTIFIER_EXPR || n->type == NODE_IDENT) && n->token.text)
+        return lookup_var(n->token.text) == TOK_KW_STRING;
+    return false;
 }
 
 static void report(ASTNode* node, const char* message) {
@@ -149,14 +187,14 @@ static void report(ASTNode* node, const char* message) {
 }
 
 static void check_assignment_type(ASTNode* lhs, ASTNode* rhs) {
-    if (!lhs || !rhs || !is_string_literal(rhs)) return;
+    if (!lhs || !rhs || !is_string_expr(rhs)) return;
     if (lhs->type != AST_IDENTIFIER_EXPR && lhs->type != NODE_IDENT) return;
     int type = lookup_var(lhs->token.text);
     if (type == TOK_KW_INT || type == TOK_KW_FLOAT || type == TOK_KW_HALF ||
         type == TOK_KW_BOOL || type == TOK_KW_CHAR) {
         char msg[192];
         snprintf(msg, sizeof(msg),
-                 "type mismatch: '%s' is numeric but is assigned a string literal",
+                 "type mismatch: '%s' is numeric but is assigned a string",
                  lhs->token.text);
         report(lhs, msg);
     }
@@ -177,13 +215,13 @@ static void check_node(ASTNode* node) {
             declare_var(node->token.text, type);
             if (node->child_count > 0) {
                 ASTNode* init = node->children[0];
-                if (is_string_literal(init) &&
+                if (is_string_expr(init) &&
                     (type == TOK_KW_INT || type == TOK_KW_FLOAT ||
                      type == TOK_KW_HALF || type == TOK_KW_BOOL ||
                      type == TOK_KW_CHAR)) {
                     char msg[192];
                     snprintf(msg, sizeof(msg),
-                             "type mismatch: '%s' is numeric but is initialized with a string literal",
+                             "type mismatch: '%s' is numeric but is initialized with a string",
                              node->token.text ? node->token.text : "variable");
                     report(node, msg);
                 }
@@ -196,7 +234,7 @@ static void check_node(ASTNode* node) {
                dedicated scope); avoid walking it twice. */
             break;
         case NODE_IMPL:
-            /* `impl Type { ... }` stores Type (and an optional trait) as
+            /* `impl Type { ... }` stores Type (and an optional target) as
                identifier children; those are type names, not variables. */
             break;
         case AST_IDENTIFIER_EXPR:
@@ -274,7 +312,10 @@ int semantic_check(ASTNode* program, const char* entry) {
     for (int i = 0; i < program->child_count; i++) {
         ASTNode* node = program->children[i];
         if (!node) continue;
-        if (node->type == AST_FUNC_DECL) ns_add(&functions, node->token.text);
+        if (node->type == AST_FUNC_DECL) {
+            check_ffi_decl(node);
+            ns_add(&functions, node->token.text);
+        }
         else if (node->type == NODE_IMPL) {
             /* Methods are emitted as `Type_method`; make both spellings
                visible so sibling methods can call each other. */
@@ -283,7 +324,7 @@ int semantic_check(ASTNode* program, const char* entry) {
                 if (!child || child->type != AST_FUNC_DECL) continue;
                 ns_add(&functions, child->token.text);
                 const char* mangled = child->token.text;
-                const char* sep = mangled ? strrchr(mangled, '_') : NULL;
+                const char* sep = mangled ? strchr(mangled, '_') : NULL;
                 if (sep && sep[1]) ns_add(&functions, sep + 1);
             }
         }

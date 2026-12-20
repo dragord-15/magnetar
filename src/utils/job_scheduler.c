@@ -6,10 +6,10 @@
 #include <unistd.h>
 
 /* ── الوقت الحالي بالمللي ثانية ── */
-double scheduler_now_ms(void) {
+float scheduler_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+    return (float)ts.tv_sec * 1000.0f + (float)ts.tv_nsec / 1000000.0f;
 }
 
 /* ── إنشاء المُجدوِل ── */
@@ -120,7 +120,7 @@ static void* worker_thread(void* arg) {
 
         /* تنفيذ الترجمة */
         CompileJob* job = sched->jobs[chosen];
-        double t_start  = scheduler_now_ms();
+        float t_start  = scheduler_now_ms();
 
         char cmd[1024];
         if (job->output)
@@ -131,7 +131,7 @@ static void* worker_thread(void* arg) {
 
         int ret = system(cmd);
 
-        double t_end         = scheduler_now_ms();
+        float t_end         = scheduler_now_ms();
         job->compile_time_ms = t_end - t_start;
         job->exit_code       = ret;
 
@@ -195,7 +195,7 @@ void scheduler_print_summary(JobScheduler* sched) {
     printf("[Scheduler] Total:     %d jobs\n", sched->job_count);
     printf("[Scheduler] Completed: %d\n",      sched->completed);
     printf("[Scheduler] Failed:    %d\n",       sched->failed);
-    double total_ms = 0;
+    float total_ms = 0;
     for (int i = 0; i < sched->job_count; i++) {
         CompileJob* job = sched->jobs[i];
         const char* st  = job->status == JOB_DONE   ? "✅" :

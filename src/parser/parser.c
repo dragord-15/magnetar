@@ -396,7 +396,9 @@ static void parser_ensure_range_struct(void) {
 /* Storage slot width of an array element. `any` is a tagged 16-byte value;
    every other element keeps the 8-byte language slot. */
 static int parser_elem_slot_size(TokenType type) {
-  return type == TOK_KW_ANY ? 16 : 8;
+  if (type == TOK_KW_ANY) return 16;
+  if (type == TOK_KW_FLOAT || type == TOK_KW_HALF) return 4;
+  return 8;
 }
 
 /* Byte width of a type token, matching how AST_VAR_DECL sizes locals in the
@@ -489,9 +491,63 @@ static int parser_expr_size(ASTNode *expr) {
   }
 }
 
-static ASTNode *parse_function_opt(Parser *parser, bool is_extern);
+static void advance_token(Parser *parser);
+static void report_error(Parser *parser, const char *message);
+static ASTNode *parse_function_opt(Parser *parser, bool is_extern, MagAbi ffi_abi);
 static ASTNode *parse_function(Parser *parser);
 static ASTNode *parse_impl_method(Parser *parser, const char *owner);
+
+static char *ffi_unquote(Token token) {
+  if (!token.text) return NULL;
+  size_t len = strlen(token.text);
+  if (len >= 2 && token.text[0] == '"' && token.text[len - 1] == '"') {
+    char *out = (char *)malloc(len - 1);
+    memcpy(out, token.text + 1, len - 2);
+    out[len - 2] = '\0';
+    return out;
+  }
+  return strdup(token.text);
+}
+
+static bool ffi_parse_abi(Token token, MagAbi *abi) {
+  char *name = ffi_unquote(token);
+  if (!name) return false;
+  if (strcmp(name, "c") == 0 || strcmp(name, "sysv") == 0 ||
+      strcmp(name, "aapcs64") == 0) {
+    *abi = MAG_ABI_C;
+    free(name);
+    return true;
+  }
+  if (strcmp(name, "mag") == 0 || strcmp(name, "magnetar") == 0) {
+    *abi = MAG_ABI_MAGNETAR;
+    free(name);
+    return true;
+  }
+  diag_report_error(token.line, token.column, "Unsupported FFI ABI", name,
+                    "Use \"c\" for the platform C ABI or \"mag\" for Magnetar ABI");
+  free(name);
+  return false;
+}
+
+static char *ffi_parse_string_option(Parser *parser, const char *option) {
+  advance_token(parser);
+  if (parser->current_token.type != TOK_STRING_LITERAL) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "Expected string literal after '%s'", option);
+    report_error(parser, msg);
+    return NULL;
+  }
+  char *value = ffi_unquote(parser->current_token);
+  advance_token(parser);
+  if (!value || !*value) {
+    diag_report_error(parser->current_token.line, parser->current_token.column,
+                      "FFI name cannot be empty", NULL,
+                      "Provide a non-empty symbol or library name");
+    free(value);
+    return NULL;
+  }
+  return value;
+}
 
 /* last_type_name must outlive advance_token(), which frees the token text it
    would otherwise point at. Rotating static buffers keep one or two live
@@ -514,7 +570,7 @@ static bool token_starts_type(Parser *parser) {
   case TOK_KW_STRING: case TOK_KW_PTR: case TOK_KW_RAW: case TOK_KW_REF:
   case TOK_KW_OWN:
   case TOK_KW_AUTO: case TOK_KW_TYPEOF: case TOK_KW_BYTE: case TOK_KW_WORD:
-  case TOK_KW_DWORD: case TOK_KW_QWORD: case TOK_KW_HALF: case TOK_KW_DOUBLE:
+  case TOK_KW_DWORD: case TOK_KW_QWORD: case TOK_KW_HALF:
   case TOK_KW_FIXED: case TOK_KW_ARRAY: case TOK_KW_TUPLE:
   case TOK_KW_DYN: case TOK_KW_SLICE: case TOK_KW_ANY:
   case TOK_KW_RANGE:
@@ -681,6 +737,9 @@ ASTNode *ASTNode_create(ASTNodeType type, Token token) {
   node->bool_value = false;
   node->is_volatile = false;
   node->char_value = 0;
+  node->ffi_abi = MAG_ABI_MAGNETAR;
+  node->ffi_library = NULL;
+  node->ffi_symbol = NULL;
   return node;
 }
 
@@ -704,6 +763,10 @@ void ASTNode_free(ASTNode *node) {
   free(node->children);
   if (node->string_value)
     free(node->string_value);
+  if (node->ffi_library)
+    free(node->ffi_library);
+  if (node->ffi_symbol)
+    free(node->ffi_symbol);
   if (node->token.text)
     free(node->token.text);
   free(node);
@@ -731,12 +794,16 @@ ASTNode *ASTNode_clone(ASTNode *node) {
   clone->bool_value = node->bool_value;
   clone->is_volatile = node->is_volatile;
   clone->char_value = node->char_value;
+  clone->ffi_abi = node->ffi_abi;
+  clone->ffi_library = node->ffi_library ? strdup(node->ffi_library) : NULL;
+  clone->ffi_symbol = node->ffi_symbol ? strdup(node->ffi_symbol) : NULL;
   return clone;
 }
 
 void Parser_init(Parser *parser, Lexer *lexer) {
   parser->lexer = lexer;
   parser->has_error = false;
+  parser->suppress_errors = false;
   parser->loop_depth = 0;
   parser->switch_depth = 0;
   parser->current_token = Lexer_next_token(parser->lexer);
@@ -785,11 +852,11 @@ static int64_t parse_int_token_text(const char *text) {
 
 /* Float literals share the digit-separator rule with integers; the optional
    `f`/`F` suffix is simply ignored by strtod. */
-static double parse_float_token_text(const char *text) {
-  if (!text) return 0.0;
+static float parse_float_token_text(const char *text) {
+  if (!text) return 0.0f;
   char buf[64];
   strip_digit_separators(text, buf, sizeof(buf));
-  return strtod(buf, NULL);
+  return strtof(buf, NULL);
 }
 
 /* Decodes a character literal (including the surrounding quotes) into its
@@ -851,9 +918,13 @@ static bool match(Parser *parser, TokenType type) {
 }
 
 static void report_error(Parser *parser, const char *message) {
-  diag_report_error(parser->current_token.line, parser->current_token.column,
-                    message, parser->current_token.text, NULL);
+  if (!parser->suppress_errors && parser->current_token.type != TOK_UNKNOWN &&
+      !(parser->current_token.type == TOK_EOF && diag_has_errors())) {
+    diag_report_error(parser->current_token.line, parser->current_token.column,
+                      message, parser->current_token.text, NULL);
+  }
   parser->has_error = true;
+  parser->suppress_errors = true;
 }
 
 static bool consume(Parser *parser, TokenType type, const char *err) {
@@ -944,8 +1015,10 @@ static ASTNode *flatten_array_initializer(ASTNode *init, int dim_count) {
 }
 
 static ASTNode *parse_statement(Parser *parser);
+static ASTNode *parse_statement_inner(Parser *parser);
 static ASTNode *parse_expression(Parser *parser);
 static ASTNode *parse_block(Parser *parser);
+static void parser_synchronize(Parser *parser);
 
 /* Element width in bytes for `p[i]` indexing. Defaults to 8 like the rest of
    the language; byte pointers (char, byte, bool) must stride by 1. */
@@ -996,6 +1069,24 @@ static int parser_index_stride(ASTNode *base) {
                  tn && (strcmp(tn, "half") == 0 || strcmp(tn, "dword") == 0 ||
                         strcmp(tn, "float") == 0))
           w = 4;
+        break;
+      }
+    } else if (b->type == AST_MEMBER_ACCESS && b->token.text) {
+      for (int si = 0; si < struct_type_count; si++) {
+        StructField *f = find_field(&struct_types[si], b->token.text);
+        if (!f) continue;
+        if (f->type_name && f->type_name[strlen(f->type_name) - 1] != '*') {
+          if (strcmp(f->type_name, "char") == 0 || strcmp(f->type_name, "byte") == 0 ||
+              strcmp(f->type_name, "bool") == 0)
+            w = 1;
+          else if (strcmp(f->type_name, "dword") == 0 || strcmp(f->type_name, "float") == 0 ||
+                   strcmp(f->type_name, "half") == 0)
+            w = 4;
+          else if (strcmp(f->type_name, "word") == 0)
+            w = 2;
+          else if (strcmp(f->type_name, "any") == 0)
+            w = 16;
+        }
         break;
       }
     }
@@ -1083,15 +1174,6 @@ static TokenType parse_type(Parser *parser) {
 static TokenType parse_type_impl(Parser *parser) {
   if (consume_type_qualifiers(parser)) last_type_is_volatile = true;
   TokenType t = parser->current_token.type;
-  if (t == TOK_KW_DOUBLE) {
-    /* `double` used to lex as an identifier, so `double x = 1.5;` silently
-       became an unknown-typed declaration and printed the raw float bits.
-       Reject it explicitly instead of producing garbage. */
-    report_error(parser,
-                 "type 'double' is not supported; use 'float' (32-bit IEEE)");
-    advance_token(parser);
-    return TOK_UNKNOWN;
-  }
   if (t == TOK_KW_AUTO) {
     advance_token(parser);
     return TOK_KW_AUTO;
@@ -1493,6 +1575,11 @@ static ASTNode *parse_postfix(Parser *parser, ASTNode *node) {
       }
     } else if (match(parser, TOK_LBRACKET)) {
       ASTNode *index_expr = parse_expression(parser);
+      if (!index_expr) {
+        report_error(parser, "Expected expression inside '[' ... ']'");
+        if (parser->current_token.type == TOK_RBRACKET) advance_token(parser);
+        continue;
+      }
       int first_extent = parser_fixed_extent(node);
       check_literal_index(parser, index_expr, first_extent, 0);
       if (parser->current_token.type == TOK_RANGE) {
@@ -1577,6 +1664,14 @@ static ASTNode *parse_postfix(Parser *parser, ASTNode *node) {
           } else if (node->type == AST_CAST_EXPR && node->string_value) {
             deref_node->string_value = strdup(node->string_value);
             deref_node->int_value = node->int_value;
+          } else if (node->type == AST_MEMBER_ACCESS && node->token.text) {
+            for (int si = 0; si < struct_type_count; si++) {
+              StructField *f = find_field(&struct_types[si], node->token.text);
+              if (f && f->type_name) {
+                deref_node->string_value = strdup(f->type_name);
+                break;
+              }
+            }
           }
           node = deref_node;
         }
@@ -2305,10 +2400,11 @@ static ASTNode *parse_block(Parser *parser) {
   return block;
 }
 
-static ASTNode *parse_statement(Parser *parser) {
+ static ASTNode *parse_statement_inner(Parser *parser) {
   bool is_static = false;
   bool is_thread_local = false;
   bool is_extern = false;
+  MagAbi ffi_abi = MAG_ABI_MAGNETAR;
   bool is_const = false;
   bool is_volatile = false;
 
@@ -2326,7 +2422,7 @@ static ASTNode *parse_statement(Parser *parser) {
     advance_token(parser);
     ASTNode *impl_node = ASTNode_create(NODE_IMPL, t);
 
-    // Parse implementer name (or Trait name if "for" follows)
+    // Parse implementer name (or target name if "for" follows)
     Token name1 = parser->current_token;
     consume(parser, TOK_IDENTIFIER, "Expected name after impl");
     char *impl_owner = name1.text ? strdup(name1.text) : NULL;
@@ -2429,8 +2525,8 @@ static ASTNode *parse_statement(Parser *parser) {
 
   // unified use parsing
   //   use X;           - namespace/simple import
-  //   use X.Y;         - import symbol from module
-  //   use X.Y as Z;    - import symbol from module as Z
+  //   use X.Y;         - import symbol from file
+  //   use X.Y as Z;    - import symbol from file as Z
   //   use X as Z;      - import as Z
   if (parser->current_token.type == TOK_KW_USE) {
     Token t = parser->current_token;
@@ -2440,7 +2536,7 @@ static ASTNode *parse_statement(Parser *parser) {
     if (name.type != TOK_SEMICOLON && name.type != TOK_EOF) {
       advance_token(parser);
     } else {
-      report_error(parser, "Expected module/namespace name after use");
+      report_error(parser, "Expected file/namespace name after use");
     }
     ASTNode_add_child(use_node, ASTNode_create(AST_IDENTIFIER_EXPR, name));
     while (parser->current_token.type == TOK_DOT || parser->current_token.type == TOK_SLASH) {
@@ -2525,13 +2621,22 @@ static ASTNode *parse_statement(Parser *parser) {
   // Unsafe block parsing
   if (parser->current_token.type == TOK_KW_UNSAFE) {
     Token t = parser->current_token;
+    int unsafe_line = t.line;
+    int unsafe_col = t.column;
     advance_token(parser);
     if (parser->current_token.type == TOK_LBRACE) {
       ASTNode *unsafe_block = parse_block(parser);
       unsafe_block->type = AST_UNSAFE_BLOCK;
-      unsafe_block->token = t;
+      if (unsafe_block->token.text) free(unsafe_block->token.text);
+      unsafe_block->token.type = TOK_KW_UNSAFE;
+      unsafe_block->token.text = strdup("unsafe");
+      unsafe_block->token.length = 6;
+      unsafe_block->token.line = unsafe_line;
+      unsafe_block->token.column = unsafe_col;
       return unsafe_block;
     }
+    diag_report_error(unsafe_line, unsafe_col, "Expected '{' after 'unsafe'",
+                      "unsafe", "Wrap unsafe statements in an 'unsafe { ... }' block");
   }
 
   // match, defer, goto, labels, and yield parsing
@@ -2664,6 +2769,10 @@ static ASTNode *parse_statement(Parser *parser) {
     } else if (parser->current_token.type == TOK_KW_EXTERN) {
       is_extern = true;
       advance_token(parser);
+      if (parser->current_token.type == TOK_STRING_LITERAL) {
+        ffi_parse_abi(parser->current_token, &ffi_abi);
+        advance_token(parser);
+      }
     } else if (parser->current_token.type == TOK_KW_CONST) {
       is_const = true;
       advance_token(parser);
@@ -2801,7 +2910,7 @@ static ASTNode *parse_statement(Parser *parser) {
   }
 
   if (is_extern && parser->current_token.type == TOK_KW_FN) {
-    return parse_function_opt(parser, true);
+    return parse_function_opt(parser, true, ffi_abi);
   }
   if (parser->current_token.type == TOK_KW_FN) {
     return parse_function(parser);
@@ -2817,7 +2926,7 @@ static ASTNode *parse_statement(Parser *parser) {
       peek_type == TOK_KW_AUTO || peek_type == TOK_KW_TYPEOF ||
       peek_type == TOK_KW_BYTE || peek_type == TOK_KW_WORD ||
       peek_type == TOK_KW_DWORD || peek_type == TOK_KW_QWORD ||
-      peek_type == TOK_KW_HALF || peek_type == TOK_KW_DOUBLE ||
+      peek_type == TOK_KW_HALF ||
       peek_type == TOK_KW_FIXED ||
       peek_type == TOK_KW_ARRAY || peek_type == TOK_KW_TUPLE ||
       peek_type == TOK_KW_DYN || peek_type == TOK_KW_SLICE ||
@@ -3012,7 +3121,7 @@ static ASTNode *parse_statement(Parser *parser) {
     }
   }
 
-  // class Name [extends Parent] [impl Interface] { ... }
+  // class Name [extends Parent] [impl Type] { ... }
   if (parser->current_token.type == TOK_KW_CLASS) {
     advance_token(parser);
 
@@ -3036,7 +3145,7 @@ static ASTNode *parse_statement(Parser *parser) {
 
     if (match(parser, TOK_KW_IMPL)) {
       consume(parser, TOK_IDENTIFIER,
-              "Expected interface/trait name after impl");
+              "Expected type name after impl");
     }
 
     consume(parser, TOK_LBRACE, "Expected '{' after class name");
@@ -3225,6 +3334,7 @@ static ASTNode *parse_statement(Parser *parser) {
         f->array_size = field_array_size;
         f->array_dim_count = field_dim_count;
         f->array_elem_type = field_elem_type;
+        f->type_name = last_type_name ? strdup(last_type_name) : NULL;
         for (int i = 0; i < MAX_ARRAY_DIMS; i++)
           f->array_dims[i] = (i < field_dim_count) ? field_dims[i] : 0;
         int elem_slot = parser_elem_slot_size(field_elem_type);
@@ -3515,6 +3625,7 @@ static ASTNode *parse_statement(Parser *parser) {
         f->array_size = field_array_size;
         f->array_dim_count = field_dim_count;
         f->array_elem_type = field_elem_type;
+        f->type_name = last_type_name ? strdup(last_type_name) : NULL;
         for (int i = 0; i < MAX_ARRAY_DIMS; i++)
           f->array_dims[i] = (i < field_dim_count) ? field_dims[i] : 0;
         /* Magnetar slots are 8 bytes wide; `any` fields are 16-byte tagged
@@ -3645,7 +3756,6 @@ static ASTNode *parse_statement(Parser *parser) {
                         peek_type == TOK_KW_BYTE || peek_type == TOK_KW_WORD ||
                         peek_type == TOK_KW_DWORD ||
                         peek_type == TOK_KW_QWORD || peek_type == TOK_KW_HALF ||
-                        peek_type == TOK_KW_DOUBLE ||
                         peek_type == TOK_KW_VOLATILE ||
                         peek_type == TOK_KW_REGISTER);
 
@@ -3904,7 +4014,16 @@ static ASTNode *parse_statement(Parser *parser) {
   return stmt;
 }
 
-static ASTNode *parse_function_opt(Parser *parser, bool is_extern) {
+static ASTNode *parse_statement(Parser *parser) {
+  ASTNode *node = parse_statement_inner(parser);
+  if (parser->has_error) {
+    parser_synchronize(parser);
+    parser->has_error = false;
+  }
+  return node;
+}
+
+static ASTNode *parse_function_opt(Parser *parser, bool is_extern, MagAbi ffi_abi) {
   int saved_var_count = parser_var_count;
   advance_token(parser);
   if (parser->current_token.type != TOK_IDENTIFIER) {
@@ -3919,6 +4038,7 @@ static ASTNode *parse_function_opt(Parser *parser, bool is_extern) {
   fn_node->token.text = fn_name_copy;
   if (is_extern) {
     fn_node->int_value = 1; // Mark as extern function!
+    fn_node->ffi_abi = ffi_abi;
   }
   advance_token(parser);
 
@@ -3987,6 +4107,21 @@ static ASTNode *parse_function_opt(Parser *parser, bool is_extern) {
           : ((fn_node->int_value >> 8) == TOK_KW_ANY ? "any" : NULL));
 
   if (is_extern) {
+    while ((parser->current_token.type == TOK_IDENTIFIER &&
+            parser->current_token.text &&
+            strcmp(parser->current_token.text, "from") == 0) ||
+           parser->current_token.type == TOK_KW_AS) {
+      bool is_library = parser->current_token.type == TOK_IDENTIFIER;
+      const char* option = is_library ? "from" : "as";
+      char* value = ffi_parse_string_option(parser, option);
+      char** target = is_library ? &fn_node->ffi_library : &fn_node->ffi_symbol;
+      if (*target) {
+        report_error(parser, "Duplicate FFI option");
+        free(value);
+      } else {
+        *target = value;
+      }
+    }
     consume(parser, TOK_SEMICOLON,
             "Expected ';' after extern function declaration");
   } else {
@@ -3997,7 +4132,7 @@ static ASTNode *parse_function_opt(Parser *parser, bool is_extern) {
 }
 
 static ASTNode *parse_function(Parser *parser) {
-  return parse_function_opt(parser, false);
+  return parse_function_opt(parser, false, MAG_ABI_MAGNETAR);
 }
 
 /* A method declared in an `impl Type { ... }` block. It behaves exactly like a
@@ -4104,6 +4239,42 @@ static ASTNode *parse_impl_method(Parser *parser, const char *owner) {
   return method;
 }
 
+static bool is_recovery_start(TokenType type) {
+  switch (type) {
+    case TOK_KW_FN: case TOK_KW_LET: case TOK_KW_CONST: case TOK_KW_STRUCT:
+    case TOK_KW_INT: case TOK_KW_FLOAT: case TOK_KW_BOOL: case TOK_KW_CHAR:
+    case TOK_KW_STRING: case TOK_KW_VOID: case TOK_KW_AUTO: case TOK_KW_ANY:
+    case TOK_KW_BYTE: case TOK_KW_WORD: case TOK_KW_DWORD: case TOK_KW_QWORD:
+    case TOK_KW_RETURN: case TOK_KW_IF: case TOK_KW_FOR: case TOK_KW_WHILE:
+    case TOK_KW_SWITCH: case TOK_KW_BREAK: case TOK_KW_CONTINUE:
+    case TOK_PRINT: case TOK_LBRACE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static void parser_synchronize(Parser *parser) {
+  parser->suppress_errors = false;
+  if (parser->current_token.type == TOK_EOF) return;
+  if (parser->current_token.type == TOK_SEMICOLON) {
+    advance_token(parser);
+    return;
+  }
+  if (parser->current_token.type == TOK_RBRACE ||
+      is_recovery_start(parser->current_token.type)) return;
+
+  while (parser->current_token.type != TOK_EOF) {
+    advance_token(parser);
+    TokenType type = parser->current_token.type;
+    if (type == TOK_SEMICOLON) {
+      advance_token(parser);
+      return;
+    }
+    if (type == TOK_RBRACE || is_recovery_start(type)) return;
+  }
+}
+
 static char* parser_entry_name = NULL;
 
 const char* Parser_get_entry_name(void) {
@@ -4138,11 +4309,15 @@ ASTNode *Parser_parse(Parser *parser) {
       }
     } else {
       ASTNode *stmt = parse_statement(parser);
-      if (stmt)
+      if (stmt) {
+        if (stmt->type == AST_VAR_DECL)
+          stmt->bool_value = true;
         ASTNode_add_child(root, stmt);
+      }
     }
     if (parser->has_error) {
-      advance_token(parser);
+      parser_synchronize(parser);
+      parser->has_error = false;
     }
   }
   cleanup_parser_vars();

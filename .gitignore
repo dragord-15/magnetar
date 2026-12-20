@@ -3,7 +3,22 @@
 *.so
 mag
 magc
+mgfmt
+mglint
+mgpkg
 build/
 .vscode/
 local_photos/
 payload.apk
+# build artifacts
+src/**/*.o
+src/*.o
+**/*.o
+
+# huge assets (GitHub >100MB limit)
+FanghHa_Building_Blende.glb
+map.glb
+game/assets/map.obj
+silide.glb
+silide_game_scene.blend
+silide_game_scene.blend1

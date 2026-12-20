@@ -1070,8 +1070,8 @@ fn plt_show() -> void {
                             gui_fill_rounded_rect(tip_x, tip_y, tw, 24, 4, 0x11111B);
                             gui_draw_rounded_rect(tip_x, tip_y, tw, 24, 4, PLT_BLUE);
 
-                            gui_draw_text(tip_x + 8, tip_y + 4, sx_str, PLT_TEXT_DARK, 0x11111B, 1);
-                            gui_draw_text(tip_x + 8 + gui_text_width(sx_str, 1), tip_y + 4, ", ", PLT_TEXT_DARK, 0x11111B, 1);
+                            gui_draw_text(tip_x + 8, tip_y + 4, sx_str, 0xCDD6F4, 0x11111B, 1);
+                            gui_draw_text(tip_x + 8 + gui_text_width(sx_str, 1), tip_y + 4, ", ", 0xCDD6F4, 0x11111B, 1);
                             gui_draw_text(tip_x + 22 + gui_text_width(sx_str, 1), tip_y + 4, sy_str, PLT_MINT, 0x11111B, 1);
 
                             hovered = 1;

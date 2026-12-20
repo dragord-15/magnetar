@@ -3,7 +3,7 @@
 
 #include <stddef.h>
 
-// Simple mark-and-sweep GC interface stub
+// Simple mark-and-sweep GC stub
 typedef struct GC_Object {
     struct GC_Object* next;
     int marked;

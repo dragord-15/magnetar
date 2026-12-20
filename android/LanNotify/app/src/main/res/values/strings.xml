@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Magnetar LAN Notify</string>
+    <string name="title">Magnetar LAN Notify</string>
+    <string name="subtitle">استقبال إشعارات لينيكس على نفس شبكة Wi-Fi</string>
+    <string name="label_host">عنوان IP لحاسوب لينيكس</string>
+    <string name="hint_host">192.168.1.x</string>
+    <string name="label_port">المنفذ (Port)</string>
+    <string name="hint_port">8765</string>
+    <string name="label_token">رمز التحقق (Shared Token)</string>
+    <string name="hint_token">نفس الرمز الموجود في لينيكس</string>
+    <string name="connect">اتصال</string>
+    <string name="disconnect">قطع اتصال</string>
+    <string name="test_notification">إشعار تجريبي</string>
+    <string name="status_idle">الحالة: غير متصل</string>
+    <string name="help">أدخل IP حاسوب لينيكس (ليس IP الهاتف). يُحفظ الرمز محلياً. عند انقطاع الاتصال يُعاد المحاولة تلقائياً بتأخير متصاعد حتى 30 ثانية.</string>
+    <string name="channel_low">إشعارات منخفضة</string>
+    <string name="channel_normal">إشعارات عادية</string>
+    <string name="channel_critical">إشعارات حرجة</string>
+    <string name="channel_status">حالة الاتصال</string>
+    <string name="connected">متصل</string>
+    <string name="disconnected">غير متصل</string>
+</resources>

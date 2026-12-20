@@ -121,7 +121,7 @@ fn _tls_host_port(string host, int port) -> string {
 // Child-side argv construction and exec
 // -------------------------------------------------------------
 
-fn _tls_exec_child(string openssl_path, string host, int port, int in_r, int out_w, int devnull) -> void {
+fn _tls_exec_child(string openssl_path, string host, int port, int in_r, int out_w, int devnull, bool verify) -> void {
     sys_dup2(in_r, 0);
     sys_dup2(out_w, 1);
     if (devnull >= 0) { sys_dup2(devnull, 2); }
@@ -137,7 +137,9 @@ fn _tls_exec_child(string openssl_path, string host, int port, int in_r, int out
     argv[a] = cast<char*>("-quiet"); a = a + 1;
     argv[a] = cast<char*>("-ign_eof"); a = a + 1;
     argv[a] = cast<char*>("-connect"); a = a + 1;
-    argv[a] = cast<char*>(hostport); a = a + 1;
+    if (verify) {
+        argv[a] = cast<char*>("-verify_return_error"); a = a + 1;
+    }
     argv[a] = cast<char*>("-servername"); a = a + 1;
     argv[a] = cast<char*>(host); a = a + 1;
     argv[a] = null;
@@ -188,7 +190,7 @@ fn tls_raw_exchange(string host, int port, char* request, int request_len, int t
     if (pid == 0) {
         sys_close(in_w);
         sys_close(out_r);
-        _tls_exec_child(openssl_path, host, port, in_r, out_w, devnull);
+        _tls_exec_child(openssl_path, host, port, in_r, out_w, devnull, verify);
         sys_exit(127);
     }
 

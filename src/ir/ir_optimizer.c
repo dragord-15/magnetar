@@ -137,6 +137,103 @@ static bool fold_instruction(IR_Inst *ins, FoldEnv *env) {
     return false;
 }
 
+#define CSE_MAX_ENTRIES 8192
+#define CSE_MAX_VREG    65536
+
+typedef struct {
+    IR_Opcode op;
+    int src1;
+    int src2;
+    int src1_version;
+    int src2_version;
+    int dst_version;
+    int dst;
+} CseEntry;
+
+typedef struct {
+    CseEntry entries[CSE_MAX_ENTRIES];
+    size_t count;
+    int version[CSE_MAX_VREG];
+} CseEnv;
+
+static bool cse_is_pure(IR_Opcode op) {
+    switch (op) {
+        case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
+        case IR_NEG: case IR_AND: case IR_OR: case IR_XOR:
+        case IR_SHL: case IR_SHR: case IR_MOV:
+        case IR_SETGT: case IR_SETLT: case IR_SETGE: case IR_SETLE:
+        case IR_SETEQ: case IR_SETNE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static int cse_version(const CseEnv *env, int reg) {
+    if (reg < 0 || reg >= CSE_MAX_VREG) return -1;
+    return env->version[reg];
+}
+
+static size_t eliminate_common_subexpressions(IR_Program *prog) {
+    if (!prog || prog->count < 2) return 0;
+
+    CseEnv *env = (CseEnv *)calloc(1, sizeof(*env));
+    if (!env) return 0;
+
+    size_t replaced = 0;
+    for (size_t i = 0; i < prog->count; i++) {
+        IR_Inst *ins = &prog->instructions[i];
+        if (control_flow_barrier(ins->op)) {
+            env->count = 0;
+            continue;
+        }
+        if (!cse_is_pure(ins->op) || ins->dst < 0 || ins->dst >= CSE_MAX_VREG) {
+            if (ins->dst >= 0 && ins->dst < CSE_MAX_VREG)
+                env->version[ins->dst]++;
+            continue;
+        }
+
+        int v1 = cse_version(env, ins->src1);
+        int v2 = cse_version(env, ins->src2);
+        bool found = false;
+        for (size_t j = 0; j < env->count; j++) {
+            CseEntry *e = &env->entries[j];
+            if (e->op == ins->op && e->src1 == ins->src1 &&
+                e->src2 == ins->src2 && e->src1_version == v1 &&
+                e->src2_version == v2 && e->dst != ins->dst &&
+                e->dst_version == cse_version(env, e->dst)) {
+                int dst = ins->dst;
+                const char *label = ins->label;
+                ASTNode *ast = ins->ast_node;
+                *ins = (IR_Inst){0};
+                ins->op = IR_MOV;
+                ins->dst = dst;
+                ins->src1 = e->dst;
+                ins->label = label;
+                ins->ast_node = ast;
+                replaced++;
+                found = true;
+                break;
+            }
+        }
+        if (!found && env->count < CSE_MAX_ENTRIES) {
+            CseEntry *e = &env->entries[env->count++];
+            e->op = ins->op;
+            e->src1 = ins->src1;
+            e->src2 = ins->src2;
+            e->src1_version = v1;
+            e->src2_version = v2;
+            e->dst_version = env->version[ins->dst] + 1;
+            e->dst = ins->dst;
+        }
+
+        env->version[ins->dst]++;
+    }
+
+    free(env);
+    return replaced;
+}
+
 static size_t fold_constants(IR_Program *prog) {
     if (!prog || prog->count == 0) return 0;
 
@@ -168,5 +265,6 @@ void ir_optimize(IR_Program *prog) {
     fold_mov_self(prog);
     fold_xor_zero(prog);
     fold_constants(prog);
+    eliminate_common_subexpressions(prog);
     remove_nop(prog);
 }

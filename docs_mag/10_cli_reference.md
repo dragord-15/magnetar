@@ -1,7 +1,7 @@
 # 10 — مرجع سطر الأوامر (CLI)
 
 > **TL;DR**
-> - `./magc <source.mg> [خيارات]` — والخيارات: `-c`, `-o`, `--target`, `--format`, `--watch`, `--help`.
+> - `./magc <source.mg> [خيارات]` — والخيارات: `-c`, `-o`, `--target`, `--format`, `--entry`, `--bounds-check`, `--ffi-list`, `--link`, `--watch`/`-w`, `--burst`, `--version`, `--help`.
 > - بلا `-o` ينتج `a.out`، ومع `-c` ينتج كائناً باسم مشتق من اسم المصدر.
 > - الأهداف: `x86_64` مستقر، `arm64`/`aarch64` يعملان، `riscv` مخطط له، `baremetal` غير منفّذ.
 > - الصيغ: `elf` (افتراضي)، `pe` (x86_64 فقط)، `asm` (قائمة تجميع)، `bin` (بايتات خام).
@@ -25,23 +25,36 @@
 | `--target=<arch>` | صيغة مختصرة للخيار نفسه |
 | `--format <fmt>` | تحديد صيغة الخرج |
 | `--format=<fmt>` | صيغة مختصرة |
-| `--bounds-check` | رفض الفهارس الحرفية خارج حدود المصفوفات `fixed` وقت الترجمة (افتراضياً متوقف) |
+| `--entry <name>` | دالة الدخول المُستدعاة عند البدء (افتراضياً `main`)؛ صيغة `--entry=<name>` مدعومة |
+| `--bounds-check` | رفض الفهارس الحرفية خارج حدود المصفوفات `fixed` **وقت الترجمة فقط**؛ لا فحص للفهارس غير الحرفية ولا فحص تشغيلي (افتراضياً متوقف) |
+| `--ffi-list` | طباعة تصريحات extern/FFI كـ `name, abi, library, symbol` والخروج |
+| `--link` | إنتاج ELF ديناميكي x86_64 يستخدم مكتبات `from "..."` |
 | `--watch` , `-w` | وضع المراقبة الحيّ (Live Coding) |
+| `--burst[=N]` | الترجمة مرة ثم التشغيل N مرة مع توقيت (افتراضياً 10) |
+| `--version` | طباعة إصدار المترجم |
 | `--help` , `-h` | عرض رسالة المساعدة |
+
+> `-c` ينتج ملف كائن ELF/MAGO فقط؛ لا يمكن دمجه مع `--format=asm` أو `--format=bin`.
+> للحصول على بايتات خام استخدم `--format=bin` بدون `-c` (رسالة الخطأ تذكر الحل نفسه).
 
 ## الرسالة الافتراضية
 
 ```text
-Magnetar Compiler v3.5
-Usage: ./magc <source.mg> [-c] [-o <output>] [--target <arch>] [--format <fmt>] [--entry <name>] [--watch|-w]
+Magnetar Compiler v3.9
+Usage: ./magc <source.mg> [-c] [-o <output>] [--target <arch>] [--format <fmt>] [--entry <name>] [--link] [--watch|-w] [--burst[=N]] [--version]
 
 Options:
   -c                Compile to object file (.o)
   -o <output>       Output file name
   --target <arch>   Target: x86_64, arm64/aarch64 (native default on ARM), riscv, windows/win64
   --format <fmt>    Output format: elf (default), pe (x86_64 only), asm, bin
+  --entry <name>    Entry function called at startup (default: main)
   --bounds-check    Reject literal indices outside fixed-array bounds at compile time
+  --ffi-list        Print extern/FFI declarations as name, abi, library, symbol
+  --link            Produce a dynamically linked ELF using extern from "..." libraries
   -w, --watch       Live compile and run on file changes
+  --burst[=N]       Compile once, then run N times with timings (default 10)
+  --version         Print compiler version
   -h, --help        Show this help message
 
 Targets status:
@@ -133,6 +146,19 @@ Error: No source file specified.
 > - `./magc` **بلا أي وسيط** ⇒ يطبع رسالة استخدام **مختصرة** (بدون سطر `-h, --help`،
 >   وحالة الأهداف مكتوبة `Stable` / `In progress`) ويخرج بالرمز `1`.
 > - `./magc --watch` (خيارات بلا ملف) ⇒ يطبع `Error: No source file specified.` ويخرج بالرمز `1`.
+
+## أدوات المطوّر (developer tools)
+
+أدوات منفصلة تُبنى بـ `make tools` (أو `make mgfmt` / `make mglint` / `make mgpkg`) وتُثبَّت
+مع `make install` وتُزال بـ `make uninstall`. الاختبارات: `tests/mgfmt.sh`، `tests/mglint.sh`، `tests/mgpkg.sh`.
+
+| الأداة | الغرض |
+|--------|-------|
+| `mgfmt` | منسّق الكود (`mgfmt <file.mg>`, `--check`, ...) |
+| `mglint` | فاحص نمط/أخطاء (`mglint <file.mg>`, ...) |
+| `mgpkg` | إدارة حزم (`mgpkg ...`) |
+
+أما `mag` (رابط الكائنات المستقل) فيُبنى ضمن `make` ويُثبَّت مع `magc`.
 
 ## كود الخروج
 

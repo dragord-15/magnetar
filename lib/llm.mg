@@ -50,10 +50,10 @@ fn llm_gemini_generate(string api_key, string model, string system_prompt, strin
     string body = sb.to_string();
     sb.free_builder();
 
-    string url = str_concat("https://generativelanguage.googleapis.com/v1beta/models/",
-                 str_concat(model, str_concat(":generateContent?key=", api_key)));
+    string url = str_concat("https://generativelanguage.googleapis.com/v1beta/models/", model);
 
-    HttpResponse resp = http_request_ex("POST", url, body, "application/json", "", true, 30000, true);
+    string auth_header = str_concat("X-Api-Key: ", api_key);
+    HttpResponse resp = http_request_ex("POST", url, body, "application/json", auth_header, true, 30000, true);
 
     if (resp.error != "") {
         return str_concat("⚠️ خطأ في الاتصال بنموذج الذكاء الاصطناعي: ", resp.error);

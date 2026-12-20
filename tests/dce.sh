@@ -37,5 +37,32 @@ output="$("$WORK/with")"
 [[ "$output" == "41" ]]
 check $? "reachable call still works after DCE"
 
+cat > "$WORK/methods_with.mg" <<'EOF'
+struct Box {
+    int value;
+    fn get() -> int { return value; }
+    fn unused() -> int { return 99; }
+}
+fn main() { Box b; b.value = 41; print(b.get()); print("\n"); }
+EOF
+cat > "$WORK/methods_without.mg" <<'EOF'
+struct Box {
+    int value;
+    fn get() -> int { return value; }
+}
+fn main() { Box b; b.value = 41; print(b.get()); print("\n"); }
+EOF
+"$MAGC" "$WORK/methods_with.mg" -o "$WORK/methods_with" >"$WORK/log" 2>&1
+check $? "compiles source with an unused struct method"
+"$MAGC" "$WORK/methods_without.mg" -o "$WORK/methods_without" >"$WORK/log" 2>&1
+check $? "compiles equivalent source without the method"
+size_with="$(stat -c %s "$WORK/methods_with")"
+size_without="$(stat -c %s "$WORK/methods_without")"
+[[ "$size_with" == "$size_without" ]]
+check $? "ELF size is identical after removing unused method ($size_with vs $size_without)"
+output="$("$WORK/methods_with")"
+[[ "$output" == "41" ]]
+check $? "reachable method still works after DCE"
+
 echo "dce: pass=$pass fail=$fail"
 [[ $fail -eq 0 ]]

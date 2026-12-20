@@ -396,10 +396,9 @@ fn draw_hline(int row, int col, int length, int r, int g, int b) -> void {
 fn draw_window(int row, int col, int height, int width, string title,
                int bg_r, int bg_g, int bg_b, int bd_r, int bd_g, int bd_b) -> void {
     // Title bar
-    int tbr, tbg, tbb;
-    tbr = darken_c(bg_r, 0.3);
-    tbg = darken_c(bg_g, 0.3);
-    tbb = darken_c(bg_b, 0.3);
+    int tbr = darken_c(bg_r, 0.3);
+    int tbg = darken_c(bg_g, 0.3);
+    int tbb = darken_c(bg_b, 0.3);
     fill_rect(row, col, 3, width, tbr, tbg, tbb);
     set_fg(200, 200, 220);
     cursor_to(row + 1, col + 2);
@@ -415,13 +414,13 @@ fn draw_window(int row, int col, int height, int width, string title,
 
 fn draw_button(int row, int col, int width, string label, int focused,
                int btn_r, int btn_g, int btn_b, int bd_r, int bd_g, int bd_b, int fg_r, int fg_g, int fg_b) -> void {
-    int br, bg, bb;
+    int br = btn_r;
+    int bg = btn_g;
+    int bb = btn_b;
     if (focused == 1) {
         br = lighten_c(btn_r, 0.3);
         bg = lighten_c(btn_g, 0.3);
         bb = lighten_c(btn_b, 0.3);
-    } else {
-        br = btn_r; bg = btn_g; bb = btn_b;
     }
     fill_rect(row, col, 3, width, br, bg, bb);
     draw_rect(row, col, 3, width, bd_r, bd_g, bd_b);
@@ -447,10 +446,9 @@ fn draw_progress(int row, int col, int width, float value,
     int fill_w = width * value;
 
     // Track background
-    int tr, tg, tb;
-    tr = lighten_c(bg_r, 0.15);
-    tg = lighten_c(bg_g, 0.15);
-    tb = lighten_c(bg_b, 0.15);
+    int tr = lighten_c(bg_r, 0.15);
+    int tg = lighten_c(bg_g, 0.15);
+    int tb = lighten_c(bg_b, 0.15);
     fill_rect(row, col, 3, width, tr, tg, tb);
 
     // Fill
@@ -483,10 +481,9 @@ fn draw_label(int row, int col, string text, int fg_r, int fg_g, int fg_b) -> vo
 
 fn draw_panel(int row, int col, int height, int width, string title,
               int bg_r, int bg_g, int bg_b, int bd_r, int bd_g, int bd_b) -> void {
-    int pr, pg, pb;
-    pr = lighten_c(bg_r, 0.05);
-    pg = lighten_c(bg_g, 0.05);
-    pb = lighten_c(bg_b, 0.05);
+    int pr = lighten_c(bg_r, 0.05);
+    int pg = lighten_c(bg_g, 0.05);
+    int pb = lighten_c(bg_b, 0.05);
     fill_rect(row, col, height, width, pr, pg, pb);
     draw_rect(row, col, height, width, bd_r, bd_g, bd_b);
     if (title != "") {
@@ -501,10 +498,9 @@ fn draw_panel(int row, int col, int height, int width, string title,
 
 fn draw_statusbar(int row, int col, int width, string text, string ctx,
                   int bg_r, int bg_g, int bg_b, int bd_r, int bd_g, int bd_b) -> void {
-    int sr, sg, sb;
-    sr = darken_c(bg_r, 0.2);
-    sg = darken_c(bg_g, 0.2);
-    sb = darken_c(bg_b, 0.2);
+    int sr = darken_c(bg_r, 0.2);
+    int sg = darken_c(bg_g, 0.2);
+    int sb = darken_c(bg_b, 0.2);
     fill_rect(row, col, 3, width, sr, sg, sb);
     draw_hline(row, col, width, bd_r, bd_g, bd_b);
     set_fg(100, 100, 130);

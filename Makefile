@@ -44,8 +44,14 @@ SRC = $(FRONTEND_SRC) $(BACKEND_SRC)
 OBJS = $(SRC:.c=.o)
 TARGET = magc
 
+MGFMT_SRC = src_mgfmt/main.c src/lexer/lexer.c src/utils/diagnostics.c
+MGLINT_SRC = src_mglint/main.c src/parser/parser.c src/lexer/lexer.c \
+      src/utils/diagnostics.c src/utils/arena.c src/utils/hashmap.c
+MGPKG_SRC = src_mgpkg/main.c
+TOOLS = mgfmt mglint mgpkg
+
 # ── Main target ──
-all: clean $(TARGET) mag
+all: $(TARGET) mag tools
 	@echo "✅ Magnetar Compiler & Linker built successfully!"
 	@echo "Run: ./magc <source.mg> [-c] [-o output] [--target arch]"
 	@echo "Run: ./mag <obj1.o> <obj2.o> ... -o <output> [--target arch]"
@@ -72,6 +78,19 @@ mag: src/mag.o $(MAG_BACKEND_OBJS) $(MAG_FRONTEND_OBJS)
 	@echo "🔗 Linking custom linker mag..."
 	$(CC) $(CFLAGS) -o $@ src/mag.o $(MAG_BACKEND_OBJS) $(MAG_FRONTEND_OBJS) $(LDFLAGS)
 	@echo "✅ Done!"
+
+# ── Developer tools ──
+tools: mgfmt mglint mgpkg
+	@echo "✅ Developer tools built: mgfmt, mglint, mgpkg"
+
+mgfmt: $(MGFMT_SRC)
+	$(CC) $(CFLAGS) -o $@ $(MGFMT_SRC)
+
+mglint: $(MGLINT_SRC)
+	$(CC) $(CFLAGS) -o $@ $(MGLINT_SRC)
+
+mgpkg: $(MGPKG_SRC)
+	$(CC) -Wall -Wextra -std=gnu11 -O2 -o $@ $(MGPKG_SRC)
 
 # ── Compile each .c to .o ──
 src/%.o: src/%.c
@@ -137,31 +156,30 @@ clean:
 	@rm -f src/backend/x86_64/*.o
 	@rm -f src/backend/arm64/*.o
 	@rm -f src/backend/riscv/*.o
-	@rm -f $(TARGET) mag
+	@rm -f $(TARGET) mag $(TOOLS)
 	@echo "✅ Clean!"
 
 # ── تثبيت ──
-install: $(TARGET) mag
+install: $(TARGET) mag tools
 	@echo "📦 Remove last version..."
-	@sudo rm -f /usr/local/bin/magc /usr/local/bin/mag
-	@sudo rm -f /bin/magc /bin/mag
+	@sudo rm -f /usr/local/bin/magc /usr/local/bin/mag /usr/local/bin/mgfmt /usr/local/bin/mglint /usr/local/bin/mgpkg
+	@sudo rm -f /bin/magc /bin/mag /bin/mgfmt /bin/mglint /bin/mgpkg
 	@echo "📦 Installing magnetar..."
-	@sudo install -m 755 $(TARGET) /usr/local/bin/
-	@sudo install -m 755 mag /usr/local/bin/
-	@sudo install -m 755 $(TARGET) /bin/
-	@sudo install -m 755 mag /bin/
+	@sudo install -m 755 $(TARGET) mag mgfmt mglint mgpkg /usr/local/bin/
+	@sudo install -m 755 $(TARGET) mag mgfmt mglint mgpkg /bin/
 	@echo "📦 Installing magnetar lib..."
 	@sudo mkdir -p /usr/local/lib/magnetar/lib
 	@sudo mkdir -p /usr/lib/magnetar/lib
 	@sudo cp lib/*.mg /usr/local/lib/magnetar/lib/ 2>/dev/null || true
 	@sudo cp lib/*.mg /usr/lib/magnetar/lib/ 2>/dev/null || true
-	@echo "✅ Magnetar installed! Use 'magc' and 'mag' anywhere."
+	@echo "✅ Magnetar installed! Use 'magc', 'mag', 'mgfmt', 'mglint', 'mgpkg'."
 
 # ── إزالة التثبيت ──
 uninstall:
 	@echo "🗑️  Uninstalling magnetar..."
-	@sudo rm -f /usr/local/bin/magc /usr/local/bin/mag
-	@sudo rm -f /usr/bin/magc /usr/bin/mag
+	@sudo rm -f /usr/local/bin/magc /usr/local/bin/mag /usr/local/bin/mgfmt /usr/local/bin/mglint /usr/local/bin/mgpkg
+	@sudo rm -f /usr/bin/magc /usr/bin/mag /usr/bin/mgfmt /usr/bin/mglint /usr/bin/mgpkg
+	@sudo rm -f /bin/magc /bin/mag /bin/mgfmt /bin/mglint /bin/mgpkg
 	@echo "🗑️  Uninstalling magnetar lib..."
 	@sudo rm -rf /usr/lib/magnetar
 	@sudo rm -rf /usr/local/lib/magnetar
@@ -170,7 +188,7 @@ uninstall:
 	@echo "✅ Magnetar uninstalled!"
 
 # ── اختبار ──
-test: $(TARGET) mag
+test: $(TARGET) mag tools
 	@echo "🧪 Running tests/run.sh..."
 	@bash tests/run.sh
 	@echo "🧪 Running tests/bounds_check.sh..."
@@ -181,6 +199,24 @@ test: $(TARGET) mag
 	@bash tests/semantic.sh
 	@echo "🧪 Running tests/parity.sh..."
 	@bash tests/parity.sh
+	@echo "🧪 Running tests/ir_folding.sh..."
+	@bash tests/ir_folding.sh
+	@echo "🧪 Running tests/ir_cse.sh..."
+	@bash tests/ir_cse.sh
+	@echo "🧪 Running tests/mgfmt.sh..."
+	@bash tests/mgfmt.sh
+	@echo "🧪 Running tests/mglint.sh..."
+	@bash tests/mglint.sh
+	@echo "🧪 Running tests/mgpkg.sh..."
+	@bash tests/mgpkg.sh
+	@echo "🧪 Running tests/diagnostics.sh..."
+	@bash tests/diagnostics.sh
+	@echo "🧪 Running tests/ffi.sh..."
+	@bash tests/ffi.sh
+	@echo "🧪 Running tests/dynamic.sh..."
+	@bash tests/dynamic.sh
+	@echo "🧪 Running tests/glb_phase1.sh..."
+	@bash tests/glb_phase1.sh
 	@echo "✅ All test suites passed!"
 
 # ── معلومات ──
@@ -198,8 +234,9 @@ help:
 	@echo "  make clean    - Clean build files"
 	@echo "  make install  - Install to /usr/local/bin"
 	@echo "  make uninstall- Remove from system"
-	@echo "  make test     - Run tests/run.sh and tests/parity.sh"
+	@echo "  make tools    - Build mgfmt, mglint, mgpkg"
+	@echo "  make test     - Run all test suites"
 	@echo "  make info     - Show installation info"
 	@echo "  make help     - Show this message"
 
-.PHONY: all clean install uninstall test info help
+.PHONY: all clean install uninstall test info help tools mgfmt mglint mgpkg

@@ -1,6 +1,6 @@
 # 26 — تشخيص الأداء: سرعة الترجمة، سرعة التنفيذ، وحجم المخرجات
 
-**حالة الدعم:** ✅ قياسات فعلية على الإصدار v3.5 (x86_64 ELF)
+**حالة الدعم:** ✅ قياسات فعلية على الإصدار v3.9 (x86_64 ELF)
 
 > **TL;DR**
 > - `magc` **أسرع بكثير في الترجمة**: 58 ms لبرنامج فيه 2000 دالة مقابل 2.5 s لـ `gcc -O2` (≈43×)،
@@ -24,7 +24,7 @@
 |---|---|
 | المعالج | Intel Core i5-8350U @ 1.70GHz — 4 أنوية / 8 خيوط (التردد الفعلي أثناء القياس ~51%) |
 | النظام | Linux 7.0.0-43-generic x86_64 |
-| المترجمان | `magc` v3.5 (هدف x86_64)، `gcc` 13.3.0 |
+| المترجمان | `magc` v3.9 (هدف x86_64)، `gcc` 13.3.0 |
 | قياس الزمن | `time.perf_counter()` من Python حول العملية كاملة للترجمة، و`sys_clock_gettime` داخل البرنامج للتنفيذ |
 | عدد التكرارات | 3 تسخين + 11 قياساً للترجمة، 7 قياسات للتنفيذ؛ نعرض **الوسيط** و**الأدنى** عند عدم الاستقرار |
 | صحة النتائج | مجاميع متطابقة بين Mag وC في كل معيار (مجموع الفرز/الإدراج، وترتيب المصفوفة) |
@@ -363,6 +363,121 @@ valgrind --tool=callgrind --callgrind-out-file=/dev/null ./bench_mag 2>&1 | grep
 | 2.3 `double` | ✅ رفض صريح | لا تغيير |
 
 ---
+
+## 13) تحقّق على مضيف x86_64 ( gcc 13.3 ) — الإصدار الحالي
+
+القياسات السابقة أُخذت على مضيف مختلف؛ يسجّل هذا القسم تشغيلاً جديداً على مضيف التحقّق
+(`x86_64`, `gcc 13.3.0`, `TARGET=x86_64 RUNS=5 bash tests/perf.sh`) بعد الإصلاحات أدناه.
+الغرض كشف التراجعات، لا استبدال الجدول التاريخي أعلاه.
+
+| القياس | قبل الإصلاحات (قاعدة `06aca1d`) | بعد التحقق | بعد الإصلاحات الحالية | الهدف |
+|---|---:|---:|---:|---:|
+| ترجمة 2000 دالة | 33 ms | 44 ms | **58 ms** | ≤ 70 ms ✅ |
+| ELF فارغ / حلقة | 198 B / 198 B | 198 B / 198 B | **200 B / 200 B** | لا تراجع ✅ |
+| ELF `algorithm`+`hashmap` | 69,587 B | 198 B | **200 B** | ≤ 15 KB ✅ |
+| ELF `gui` | 162,951 B | 1,982 B | **1,984 B** | ≤ 50 KB ✅ |
+| حلقة 10M تكرار | 45 ms | 29 ms | **33 ms** | ≤ 200 ms/100M ❌ (≈330 ms) |
+| تعليمات/تكرار (1M, Callgrind) | 40 | 31 | **28** | ≤ 15 ❌ |
+
+أثناء التحقّق ظهرت خمسة إصلاحات إضافية:
+
+1. **بناء على x86_64**: `src/main.c` يحتاج `#define _GNU_SOURCE` قبل تضمين `<ucontext.h>`
+   وإلا فشل البناء بسبب `REG_RIP/REG_RSP/REG_RBP` غير المعرَّفة مع gcc 13.3.
+2. **تراجع 3.3 على x86_64**: تحسين المعامل الحرفي كان يقرأ `token.text` بدل `int_value`،
+   فحوّل الثابت إلى صفر في العقد المُركَّبة (مثل `make_index_mul` الذي يضع نصّه `"0"` ويخزن
+   الخطوة الحقيقية في `int_value`)،
+   ففشلت 14 حالة اختبار. قراءة `int_value` أعادت النتيجة إلى خط الأساس (86 ناجحاً / 5 فاشلين).
+3. **4.1**: رسالة النجاح تستخدم `stat()` على الملف المكتوب؛ تطابق الآن `stat -c %s`.
+4. **4.4**: رسالة `--format=... -c` تذكر صراحةً استخدام `--format=bin` بدون `-c`.
+5. **DCE شامل للطرق**: `semantic_drop_unused_functions` في `src/semantic/dce.c` يبني الآن
+   رسم اعتماديات يشمل الدوال العليا وأساليب `struct`/`class` معاً، ويحلّل استدعاءات
+   `obj.method()` عبر `AST_MEMBER_ACCESS` مع حلّ نوع المستقبل من تعريفات المتغيرات عند توفره، ثم يحذف
+   التعريفات غير القابلة للوصول قبل بناء IR. سابقاً كانت أساليب مثل `StringBuilder_*` و
+   `IntList_*` تُصرف كلها لأنها داخل تعريفات الأصناف، فكان ELF يبقى 37 KB لمشروع لا يستدعي
+   سوى `main`. بعد الإصلاح يصبح 198 B للاختبار نفسه و1,982 B لـ `gui`، ويتوسّع
+   `tests/dce.sh` إلى 8 حالات (منها حالتا أسلوب مستخدم/غير مستخدم). وضع الكائن `-c` يحتفظ
+   بكل الدوال كما كان.
+
+الحالات الخمس التي كانت تفشل سابقاً في `tests/run.sh` أُصلحت جميعاً:
+
+1. `k43_unhandled_throw`: رسالة الاستثناء غير المعالَج تُكتب الآن إلى stderr عبر
+   `emit_print_string_fd(...)` بدل stdout.
+2. `k27_volatile`: تعريفات `AST_VAR_DECL` في نطاق الملف تُسجَّل كمتغيرات ثابتة في
+   `Parser_parse`، فلم تعد تستهلك stack slot في `main`.
+3. `k42_defer_try_unsafe`: قيمة `return` تُحفظ بـ `push rax` قبل تنفيذ `defer`
+   وتُستعاد بعده، فلم تعد تتغير بواسطة الدوال المؤجلة.
+4. `m03_arm64_math_stubs`: خطأ x86_64 في `tan` كان يحسب `cos(sin(x))` بعد أن
+   كتب فوق المعامل الأصلي؛ أُضيف حجز منفصل لـ `x` قبل `fsin`/`fcos`.
+5. `m06_arm64_static_any_array`: مصفوفات `fixed<any,N>` الثابتة تُخزَّن الآن كـ16 بايت
+   لكل عنصر في static pool، وتُعنَّون كعناوين مطلقة (`@abs:` patch) لسلاسلها،
+   وتُقرأ كعنوان المصفوفة بدل تحميل العنصر الأول.
+
+النتيجة الحالية: `bash tests/run.sh` → `passed: 91 failed: 0`، و`bash tests/parity.sh`
+→ `x86_64: pass=79 fail=0`, `arm64: pass=79 fail=0`. لم يعد `make test` يتجاهل
+فشل run/parity. هذه كانت قياسات مرحلة التحقق السابقة على هذا المضيف؛ حدّثها Phase 4
+في القسم 14 إلى `loop 10M: 10 ms` و`instructions/iteration: 12` مع SysV ABI.
+لا يزال 2.3 مطبَّقاً كرفض صريح لـ `double`، و3.4/3.5 موثَّقة كنقاط متبقية في `12_notes`.
+
+---
+
+## 14) Phase 4 — إغلاق الفجوة إلى C `-O0` وإثبات الأدوات
+
+القياسات التالية أخذت بعد تفعيل register promotion للحلقات البسيطة، وتقليل قوة الضرب/القسمة
+على الثوابت، وتمرير وسائط الدوال الداخلية وفق SysV ABI.
+
+### 14.1 عدّ التعليمات والحلقة
+
+| القياس | الأمر | المخرج الفعلي | الحكم |
+|---|---|---|---|
+| تعليمات/تكرار | `valgrind --tool=callgrind --callgrind-out-file=/dev/null /tmp/bench_mag` | `12,000,163 refs -> 12.0002 instructions/iteration` (1M تكرار) | ✅ `≤12` |
+| جسم الحلقة | `objdump -D -b binary -m i386:x86-64 --adjust-vma=0x400078 /tmp/code.bin` | 12 تعليمة بين `cmp` و`jge`، مع `r8/r9/r10` بدل `rbp` slots | ✅ مطابق لـ C `-O0` |
+| حلقة 100M | `/usr/bin/time -f '%e s' /tmp/bench100` | `15362841756593792 0.08 s` | ✅ `≤150 ms/100M` |
+
+### 14.2 SysV ABI
+
+تفكيك `_start` يُظهر عدم وجود `push` للوسائط قبل `call main`:
+
+```asm
+400078: mov (%rsp),%rdi
+40007c: lea 0x8(%rsp),%rsi
+400081: mov %rsp,%rdx
+400093: and $0xfffffffffffffff0,%rsp
+400099: call 0x40012b
+```
+
+ويُظهر `kernel` استقبال المعامل في `%rdi` ثم تمريره إلى `0x10(%rbp)`،
+بينما يمرّر `main` الوسيط بـ `push %rax; pop %rdi` قبل `call`.
+التحويل تدريجي: الدوال الداخلية ذات 6 وسائط عددية/مؤشرية أو أقل فقط؛
+الاستدعاءات ذات `any` أو float أو أعضاء الأصناف أو أكثر من 6 وسائط تبقى على ABI القديم.
+
+### 14.3 `quick_sort`
+
+```
+/usr/bin/time -f '%e s' /tmp/qsort_bench
+0,1000002 0.19 s
+/usr/bin/time -f '%e s' /tmp/qsort_bench
+0,1000002 0.19 s
+```
+
+✅ ضمن `≤ 200 ms` لـ 1M `int`.
+
+### 14.4 الأدوات وCLI
+
+| البند | الأمر | المخرج الفعلي |
+|---|---|---|
+| formatter | `bash tests/mgfmt.sh` | `mgfmt: pass=18 fail=0` |
+| formatter check | `./mgfmt --check /tmp/fmt_demo_w.mg` | exit `0` |
+| linter | `bash tests/mglint.sh` | `mglint: pass=12 fail=0` |
+| linter exit | `./mglint /tmp/lint_demo.mg` | `unused variable`, `unused function`, `compare boolean directly`؛ exit `1` |
+| version | `./magc --version` | `Magnetar Compiler v3.9` |
+| burst | `./magc /tmp/bench.mg --target x86_64 -o /tmp/bench_burst --burst=3` | `⚡ burst #1: compile 1ms → run 3.0ms` |
+| hot reload | watch + تعديل `/tmp/hot.mg` | `hot-v1` ثم `hot-v2` مع ظهور `MAGNETAR LIVE CODING` مرتين |
+
+### 14.5 الانحدارات
+
+`bash tests/run.sh` → `passed: 91 failed: 0`،
+`bash tests/parity.sh` → `x86_64: pass=79 fail=0`, `arm64: pass=79 fail=0`,
+`bash tests/mgfmt.sh` / `bash tests/mglint.sh` / `bash tests/mgpkg.sh` كلها green.
 
 **السابق:** [25_compiler_mermaid.md](25_compiler_mermaid.md) |
 **الفهرس:** [README.md](README.md)

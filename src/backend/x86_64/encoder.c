@@ -452,6 +452,14 @@ void pt_destroy(PatchTable* pt) {
     }
 }
 
+static uint64_t g_abs_patch_base = 0x400078ULL;
+static uint32_t g_abs_pool_start = 0;
+
+void pt_set_abs_base(uint64_t base, uint32_t pool_start) {
+    g_abs_patch_base = base;
+    g_abs_pool_start = pool_start;
+}
+
 void pt_add_patch(PatchTable* pt, size_t position, const char* label, bool is_label) {
     if (pt->count >= pt->capacity) {
         pt->capacity *= 2;
@@ -467,22 +475,29 @@ int pt_resolve_patches(CodeGen* cg, PatchTable* pt) {
     int unresolved = 0;
     for (size_t i = 0; i < pt->count; i++) {
         if (pt->patches[i].is_label) continue;
+        const char *name = pt->patches[i].label_name;
+        bool absolute = strncmp(name, "@abs:", 5) == 0;
+        if (absolute) name += 5;
         bool found = false;
         for (size_t j = 0; j < pt->count; j++) {
-            if (pt->patches[j].is_label && 
-                strcmp(pt->patches[i].label_name, pt->patches[j].label_name) == 0) {
-                int32_t offset = (int32_t)(pt->patches[j].position - pt->patches[i].position - 4);
+            if (pt->patches[j].is_label &&
+                strcmp(name, pt->patches[j].label_name) == 0) {
                 size_t pos = pt->patches[i].position;
-                cg->buffer[pos] = offset & 0xFF;
-                cg->buffer[pos + 1] = (offset >> 8) & 0xFF;
-                cg->buffer[pos + 2] = (offset >> 16) & 0xFF;
-                cg->buffer[pos + 3] = (offset >> 24) & 0xFF;
+                size_t label_pos = pt->patches[j].position;
+                uint32_t value = absolute
+                    ? (uint32_t)(g_abs_patch_base +
+                        (label_pos >= g_abs_pool_start ? label_pos - g_abs_pool_start : label_pos))
+                    : (uint32_t)(int32_t)(label_pos - pos - 4);
+                cg->buffer[pos]     = value & 0xFF;
+                cg->buffer[pos + 1] = (value >> 8) & 0xFF;
+                cg->buffer[pos + 2] = (value >> 16) & 0xFF;
+                cg->buffer[pos + 3] = (value >> 24) & 0xFF;
                 found = true;
                 break;
             }
         }
         if (!found) {
-            fprintf(stderr, "\033[1m\033[1;31merror\033[0m\033[1m: Undefined symbol '%s'\033[0m\n", pt->patches[i].label_name);
+            fprintf(stderr, "\033[1m\033[1;31merror\033[0m\033[1m: Undefined symbol '%s'\033[0m\n", name);
             unresolved++;
         }
     }
@@ -576,19 +591,31 @@ void cg_emit_movss_xmm_mem(CodeGen* cg, X64Register xmm, X64Register base, int32
 }
 
 void cg_emit_addss_xmm_xmm(CodeGen* cg, X64Register dst, X64Register src) {
-    emit_byte(cg, 0xF3); emit_byte(cg, 0x0F); emit_byte(cg, 0x58);
+    emit_byte(cg, 0xF3);
+    if (reg_index(dst) >= 8 || reg_index(src) >= 8)
+        emit_byte(cg, rex_prefix(false, reg_index(dst) >= 8, false, reg_index(src) >= 8));
+    emit_byte(cg, 0x0F); emit_byte(cg, 0x58);
     emit_byte(cg, modrm_byte(3, reg_index(dst) & 7, reg_index(src) & 7));
 }
 void cg_emit_subss_xmm_xmm(CodeGen* cg, X64Register dst, X64Register src) {
-    emit_byte(cg, 0xF3); emit_byte(cg, 0x0F); emit_byte(cg, 0x5C);
+    emit_byte(cg, 0xF3);
+    if (reg_index(dst) >= 8 || reg_index(src) >= 8)
+        emit_byte(cg, rex_prefix(false, reg_index(dst) >= 8, false, reg_index(src) >= 8));
+    emit_byte(cg, 0x0F); emit_byte(cg, 0x5C);
     emit_byte(cg, modrm_byte(3, reg_index(dst) & 7, reg_index(src) & 7));
 }
 void cg_emit_mulss_xmm_xmm(CodeGen* cg, X64Register dst, X64Register src) {
-    emit_byte(cg, 0xF3); emit_byte(cg, 0x0F); emit_byte(cg, 0x59);
+    emit_byte(cg, 0xF3);
+    if (reg_index(dst) >= 8 || reg_index(src) >= 8)
+        emit_byte(cg, rex_prefix(false, reg_index(dst) >= 8, false, reg_index(src) >= 8));
+    emit_byte(cg, 0x0F); emit_byte(cg, 0x59);
     emit_byte(cg, modrm_byte(3, reg_index(dst) & 7, reg_index(src) & 7));
 }
 void cg_emit_divss_xmm_xmm(CodeGen* cg, X64Register dst, X64Register src) {
-    emit_byte(cg, 0xF3); emit_byte(cg, 0x0F); emit_byte(cg, 0x5E);
+    emit_byte(cg, 0xF3);
+    if (reg_index(dst) >= 8 || reg_index(src) >= 8)
+        emit_byte(cg, rex_prefix(false, reg_index(dst) >= 8, false, reg_index(src) >= 8));
+    emit_byte(cg, 0x0F); emit_byte(cg, 0x5E);
     emit_byte(cg, modrm_byte(3, reg_index(dst) & 7, reg_index(src) & 7));
 }
 
@@ -630,6 +657,8 @@ void cg_emit_movd_gpr_to_xmm(CodeGen* cg, X64Register dst, X64Register src) {
 
 void cg_emit_movss_xmm_rip(CodeGen* cg, X64Register reg, int32_t disp32) {
     emit_byte(cg, 0xF3);
+    if (reg_index(reg) >= 8)
+        emit_byte(cg, rex_prefix(false, true, false, false));
     emit_byte(cg, 0x0F); emit_byte(cg, 0x10);
     emit_byte(cg, modrm_byte(0, reg_index(reg) & 7, 5));
     for (int i = 0; i < 4; i++) emit_byte(cg, (disp32 >> (i * 8)) & 0xFF);

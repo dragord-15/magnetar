@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include "version.h"
 #include "backend/backend.h"
 #include "backend/elf_writer.h"
 #include "backend/x86_64/encoder.h"
@@ -189,7 +190,7 @@ static bool patch_arm(uint8_t* code, uint32_t type, size_t pos, uint32_t target_
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        printf("Magnetar Linker v3.5 (mag)\n");
+        printf("Magnetar Linker v" MAGNETAR_VERSION " (mag)\n");
         printf("Usage: %s <obj1.o> <obj2.o> ... [-o output] [--target arch] [--kernel]\n", argv[0]);
         printf("Targets: x86_64 (default), arm64/aarch64\n");
         printf("Flags:   --kernel  OS kernel mode (no startup prefix, no main required)\n");

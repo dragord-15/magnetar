@@ -144,39 +144,3 @@ fn tan_deg(int deg) -> int {
     }
     return (s * 1000) / c;
 }
-
-
-
-// ============================================================
-// cube3d.mg — مكعب ثلاثي الأبعاد يدور في Magnetar v3.5
-// ============================================================
-
-// ===== أدوات مثلثية (من math_trig) =====
-
-fn norm_deg(int deg) -> int {
-    int d = deg % 360;
-    if (d < 0) { d = d + 360; }
-    return d;
-}
-
-fn sin_q1(int deg) -> int {
-    int tab[19] = {
-        0, 87, 174, 259, 342, 423, 500, 574, 643, 707,
-        766, 819, 866, 906, 940, 966, 985, 996, 1000
-    };
-    int idx = deg / 5;
-    if (idx > 18) { idx = 18; }
-    return tab[idx];
-}
-
-fn sin_deg(int deg) -> int {
-    int d = norm_deg(deg);
-    if (d < 90)  { return sin_q1(d); }
-    if (d < 180) { return sin_q1(180 - d); }
-    if (d < 270) { return -sin_q1(d - 180); }
-    return -sin_q1(360 - d);
-}
-
-fn cos_deg(int deg) -> int {
-    return sin_deg(deg + 90);
-}

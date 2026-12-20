@@ -133,8 +133,11 @@ static void ir_build_expr_stmt(IR_Program *prog, ASTNode *node) {
 // ── Call expression ────────────────────────────────────────────────────────
 
 static int ir_build_call(IR_Program *prog, ASTNode *node) {
-    // Push arguments first, then emit IR_CALL
-    for (int i = 0; i < node->child_count; i++) {
+    // child[0] is the callee expression when present; arguments start at child[1]
+    int start_arg = (node->child_count > 0 && node->children[0] &&
+                     (node->children[0]->type == AST_IDENTIFIER_EXPR ||
+                      node->children[0]->type == AST_MEMBER_ACCESS)) ? 1 : 0;
+    for (int i = start_arg; i < node->child_count; i++) {
         int arg = ir_build_node(prog, node->children[i]);
         if (arg >= 0) ir_emit(prog, IR_PUSH, 0, arg, 0, NULL);
     }

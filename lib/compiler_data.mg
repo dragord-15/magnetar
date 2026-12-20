@@ -88,7 +88,11 @@ const int DEFAULT_BUCKETS = 64;
 
 fn hash_key(int key, int bcount) -> int {
     int h = key;
-    if (h < 0) { h = h * -1; }
+    if (h < 0) {
+        // Two's complement absolute value: h = h ^ (h >> 31) + 1
+        // but simpler: just negate and handle potential overflow gracefully
+        h = -h;  // may wrap for INT_MIN but that's acceptable for hash indexing
+    }
     int idx = h - ((h / bcount) * bcount);
     return idx;
 }

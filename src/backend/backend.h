@@ -43,14 +43,25 @@ typedef struct {
 } ImportPatch;
 
 typedef struct {
+    char* symbol;
+    char* library;
+    uint32_t patch_offset;
+} DynamicImport;
+
+typedef struct {
     uint8_t* code;
     size_t code_size;
     uint8_t* rodata;
     size_t rodata_size;
+    uint32_t pool_start;
     ExportSymbol exports[MAX_EXPORTS];
     int num_exports;
     ImportPatch* patches;
     int num_patches;
+    char** needed;
+    int num_needed;
+    DynamicImport* dynamic_imports;
+    int num_dynamic_imports;
 } BackendResult;
 
 typedef struct Backend {
@@ -63,6 +74,7 @@ typedef struct Backend {
     bool (*generate)(void* state, IRProgram* ir, BackendResult* result, bool object_mode);
     void (*set_entry)(void* state, const char* name);
     void (*set_format)(void* state, const char* format);
+    void (*set_link)(void* state, bool enabled);
 
     bool (*write_executable)(const char* path, BackendResult* result);
     bool (*write_object)(const char* path, BackendResult* result);

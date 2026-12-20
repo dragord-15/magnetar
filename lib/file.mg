@@ -26,6 +26,7 @@ extern fn print_str(string s) -> void;
 // -------------------------------------------------------------
 const int FILE_READ               = 0;    // O_RDONLY
 const int FILE_WRITE              = 577;  // O_WRONLY | O_CREAT | O_TRUNC (1 + 64 + 512)
+const int FILE_MAX_SIZE           = 10485760; // 10 MB maximum file size to prevent DoS
 const int FILE_APPEND             = 1089; // O_WRONLY | O_CREAT | O_APPEND (1 + 64 + 1024)
 const int FILE_READ_WRITE         = 2;    // O_RDWR
 const int FILE_READ_WRITE_CREATE  = 578;  // O_RDWR | O_CREAT | O_TRUNC
@@ -135,10 +136,11 @@ fn file_read_line(int fd) -> string {
     int max_len = 2048;
     char* buf = alloc<char>(max_len + 1);
     int len = 0;
+    int r = 0;
     char* ch = alloc<char>(2);
 
     while (len < max_len) {
-        int r = sys_read(fd, ch, 1);
+        r = sys_read(fd, ch, 1);
         if (r <= 0) {
             break;
         }
@@ -214,6 +216,14 @@ fn file_write_line(int fd, string text) -> int {
 
 // Write the entire content to a file (creates or truncates)
 fn file_write_all(string path, string content) -> bool {
+    // Prevent path traversal attacks
+    if (is_path_traversal_attempt(path)) {
+        return false;
+    }
+    // Enforce maximum file size to prevent DoS
+    if (len(content) > FILE_MAX_SIZE) {
+        return false;
+    }
     int fd = file_open(path, "w");
     if (fd < 0) {
         return false;
@@ -235,6 +245,14 @@ fn file_write_all(string path, string content) -> bool {
 
 // Append content to the end of a file (creates if not existing)
 fn file_append_all(string path, string content) -> bool {
+    // Prevent path traversal attacks
+    if (is_path_traversal_attempt(path)) {
+        return false;
+    }
+    // Enforce maximum file size to prevent DoS
+    if (len(content) > FILE_MAX_SIZE) {
+        return false;
+    }
     int fd = file_open(path, "a");
     if (fd < 0) {
         return false;

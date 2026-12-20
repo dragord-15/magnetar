@@ -7,7 +7,7 @@
 //   Player 2 (Red):  Arrow keys move, J/L turn, ENTER shoot
 //   R restart (after game over), ESC quit
 
-use "lib/gui.mg";
+use "gui.mg";
 
 extern fn sleep_ms(int ms) -> void;
 
@@ -217,7 +217,7 @@ fn draw_cube(float cx, float cy, float cz, float hx, float hy, float hz, float y
 }
 
 fn draw_grid(float camx, float camy, float camz, float cpy, float spy, float cpx, float spx) -> void {
-    int col = gui_rgb(50, 55, 70);
+    int col = gui_rgb(5, 65, 90);
     int i = -6;
     while (i <= 6) {
         float p = cast<float>(i) * 2.0;

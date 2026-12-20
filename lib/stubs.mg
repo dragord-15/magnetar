@@ -6,6 +6,8 @@ use "lib/crypto.mg";
 use "lib/random.mg";
 use "lib/net.mg";
 
+extern fn sqrt(float x) -> float;
+
 // Regex stub (real regex engine not implemented in stdlib yet)
 fn regex_match(string pattern, string text) -> bool {
     if (pattern == null || text == null) { return false; }

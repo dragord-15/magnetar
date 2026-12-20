@@ -13,7 +13,9 @@ typedef struct {
 } X86_64State;
 
 static const char* g_x86_64_format = "elf";
+static bool g_x86_64_dynamic = false;
 const char* x86_64_current_format(void) { return g_x86_64_format; }
+bool x86_64_current_dynamic(void) { return g_x86_64_dynamic; }
 
 static void* x86_64_create(void) {
     X86_64State* state = (X86_64State*)malloc(sizeof(X86_64State));
@@ -22,6 +24,7 @@ static void* x86_64_create(void) {
         state->format = strdup("elf");
     }
     g_x86_64_format = "elf";
+    g_x86_64_dynamic = false;
     return state;
 }
 
@@ -49,9 +52,17 @@ static void x86_64_set_format(void* state, const char* format) {
     g_x86_64_format = st->format;
 }
 
+static void x86_64_set_link(void* state, bool enabled) {
+    (void)state;
+    g_x86_64_dynamic = enabled;
+}
+
 static bool x86_64_generate(void* state, IRProgram* ir, BackendResult* result, bool object_mode) {
     (void)state;
     backend_result_init(result);
+
+    AsmGen_set_dynamic(g_x86_64_dynamic);
+    pt_set_abs_base(g_x86_64_dynamic ? MAG_DYNAMIC_POOL_VADDR : MAG_STATIC_CODE_VADDR, 0);
 
     AsmGen gen;
     AsmGen_init(&gen, ir);
@@ -61,6 +72,14 @@ static bool x86_64_generate(void* state, IRProgram* ir, BackendResult* result, b
     if (!AsmGen_generate(&gen)) {
         AsmGen_free(&gen);
         return false;
+    }
+
+    if (g_x86_64_dynamic && !object_mode) {
+        AsmGen_set_abs_layout(MAG_DYNAMIC_POOL_VADDR, AsmGen_get_pool_start());
+        if (AsmGen_resolve_patches(&gen) > 0) {
+            AsmGen_free(&gen);
+            return false;
+        }
     }
 
     size_t code_size;
@@ -105,6 +124,30 @@ static bool x86_64_generate(void* state, IRProgram* ir, BackendResult* result, b
         }
     }
 
+    if (g_x86_64_dynamic) {
+        int needed_count = AsmGen_get_needed_count();
+        result->num_needed = needed_count;
+        if (needed_count > 0) {
+            result->needed = (char**)malloc(sizeof(char*) * (size_t)needed_count);
+            for (int i = 0; i < needed_count; i++)
+                result->needed[i] = strdup(AsmGen_get_needed(i));
+        }
+
+        int import_count = AsmGen_get_dynamic_import_count();
+        result->num_dynamic_imports = import_count;
+        if (import_count > 0) {
+            DynamicImport* imports = AsmGen_get_dynamic_imports();
+            result->dynamic_imports = (DynamicImport*)malloc(sizeof(DynamicImport) * (size_t)import_count);
+            for (int i = 0; i < import_count; i++) {
+                result->dynamic_imports[i].symbol = strdup(imports[i].symbol);
+                result->dynamic_imports[i].library = strdup(imports[i].library);
+                result->dynamic_imports[i].patch_offset = imports[i].patch_offset;
+            }
+        }
+    }
+
+    result->pool_start = AsmGen_get_pool_start();
+
     AsmGen_free(&gen);
     return true;
 }
@@ -144,7 +187,13 @@ static bool x86_64_write_executable(const char* path, BackendResult* result) {
     builder.rodata_size = result->rodata_size;
     builder.data_section = NULL;
     builder.data_size = 0;
-    builder.entry_point = 0x400000 + 64 + 56;
+    builder.entry_point = MAG_STATIC_CODE_VADDR;
+    builder.dynamic = x86_64_current_dynamic();
+    builder.pool_start = result->pool_start;
+    builder.needed = result->needed;
+    builder.needed_count = (size_t)result->num_needed;
+    builder.imports = result->dynamic_imports;
+    builder.import_count = (size_t)result->num_dynamic_imports;
 
     size_t elf_size;
     uint8_t* elf_data = elf_build(&builder, &elf_size);
@@ -393,10 +442,47 @@ static bool x86_64_generate_stub(void* state, uint8_t** buf, size_t* size, const
         cg_emit_pop_reg(cg, REG_RBP);
         cg_emit_ret(cg);
     } else if (strcmp(name, "rand_int") == 0) {
-        cg_emit_byte(cg, 0x0F); cg_emit_byte(cg, 0x31);
-        cg_emit_byte(cg, 0x48); cg_emit_byte(cg, 0xC1);
-        cg_emit_byte(cg, 0xE2); cg_emit_byte(cg, 0x20);
-        cg_emit_byte(cg, 0x48); cg_emit_byte(cg, 0x09); cg_emit_byte(cg, 0xD0);
+        uint8_t buf[128]; int sz=0;
+        buf[sz++]=0x0F; buf[sz++]=0x31;
+        buf[sz++]=0x48; buf[sz++]=0xC1; buf[sz++]=0xE2; buf[sz++]=0x20;
+        buf[sz++]=0x48; buf[sz++]=0x09; buf[sz++]=0xD0;
+        buf[sz++]=0x48; buf[sz++]=0xB9; {uint64_t c=0x9E3779B97F4A7C15ULL; for(int i=0;i<8;i++) buf[sz++]=(uint8_t)(c>>(i*8));}
+        buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xC8;
+        buf[sz++]=0x48; buf[sz++]=0x89; buf[sz++]=0xC2;
+        buf[sz++]=0x48; buf[sz++]=0xC1; buf[sz++]=0xE2; buf[sz++]=0x0D;
+        buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xD0;
+        buf[sz++]=0x48; buf[sz++]=0x89; buf[sz++]=0xC2;
+        buf[sz++]=0x48; buf[sz++]=0xC1; buf[sz++]=0xEA; buf[sz++]=0x07;
+        buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xD0;
+        buf[sz++]=0x48; buf[sz++]=0x89; buf[sz++]=0xC2;
+        buf[sz++]=0x48; buf[sz++]=0xC1; buf[sz++]=0xE2; buf[sz++]=0x11;
+        buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xD0;
+        buf[sz++]=0x48; buf[sz++]=0xB9; {uint64_t c=0xBF58476D1CE4E5B9ULL; for(int i=0;i<8;i++) buf[sz++]=(uint8_t)(c>>(i*8));}
+        buf[sz++]=0x48; buf[sz++]=0x0F; buf[sz++]=0xAF; buf[sz++]=0xC1;
+        for(int i=0;i<sz;i++) cg_emit_byte(cg, buf[i]);
+        cg_emit_ret(cg);
+    } else if (strcmp(name, "rand_float") == 0) {
+        uint8_t buf[128]; int sz=0;
+        buf[sz++]=0x0F; buf[sz++]=0x31;
+        buf[sz++]=0x48; buf[sz++]=0xC1; buf[sz++]=0xE2; buf[sz++]=0x20;
+        buf[sz++]=0x48; buf[sz++]=0x09; buf[sz++]=0xD0;
+        buf[sz++]=0x48; buf[sz++]=0xB9; {uint64_t c=0x9E3779B97F4A7C15ULL; for(int i=0;i<8;i++) buf[sz++]=(uint8_t)(c>>(i*8));}
+        buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xC8;
+        buf[sz++]=0x48; buf[sz++]=0x89; buf[sz++]=0xC2;
+        buf[sz++]=0x48; buf[sz++]=0xC1; buf[sz++]=0xE2; buf[sz++]=0x0D;
+        buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xD0;
+        buf[sz++]=0x48; buf[sz++]=0x89; buf[sz++]=0xC2;
+        buf[sz++]=0x48; buf[sz++]=0xC1; buf[sz++]=0xEA; buf[sz++]=0x07;
+        buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xD0;
+        buf[sz++]=0x48; buf[sz++]=0x89; buf[sz++]=0xC2;
+        buf[sz++]=0x48; buf[sz++]=0xC1; buf[sz++]=0xE2; buf[sz++]=0x11;
+        buf[sz++]=0x48; buf[sz++]=0x31; buf[sz++]=0xD0;
+        buf[sz++]=0x48; buf[sz++]=0xC1; buf[sz++]=0xE8; buf[sz++]=0x28;
+        buf[sz++]=0xF3; buf[sz++]=0x48; buf[sz++]=0x0F; buf[sz++]=0x2A; buf[sz++]=0xC0;
+        buf[sz++]=0xB8; {uint32_t f=0x33800000u; for(int i=0;i<4;i++) buf[sz++]=(uint8_t)(f>>(i*8));}
+        buf[sz++]=0x66; buf[sz++]=0x0F; buf[sz++]=0x6E; buf[sz++]=0xC8;
+        buf[sz++]=0xF3; buf[sz++]=0x0F; buf[sz++]=0x59; buf[sz++]=0xC1;
+        for(int i=0;i<sz;i++) cg_emit_byte(cg, buf[i]);
         cg_emit_ret(cg);
     } else if (strcmp(name, "sqrt") == 0) {
         cg_emit_push_reg(cg, REG_RBP);
@@ -1650,6 +1736,11 @@ static bool x86_64_generate_stub(void* state, uint8_t** buf, size_t* size, const
     }
 
 
+    if (cg->size == 0) {
+        cg_destroy(cg);
+        return false;
+    }
+
     *buf = (uint8_t*)malloc(cg->size);
     memcpy(*buf, cg->buffer, cg->size);
     *size = cg->size;
@@ -1671,6 +1762,7 @@ Backend* backend_x86_64_get(void) {
         .generate = x86_64_generate,
         .set_entry = x86_64_set_entry,
         .set_format = x86_64_set_format,
+        .set_link = x86_64_set_link,
         .write_executable = x86_64_write_executable,
         .write_object = x86_64_write_object,
         .generate_stub = x86_64_generate_stub,

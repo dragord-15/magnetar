@@ -13,6 +13,12 @@
 //   let n = random_int(1, 100);
 //   let f = random_float();
 //   let s = random_secure_hex(16);
+
+extern fn sys_getrandom(char* buf, int buflen, int flags) -> int;
+extern fn get_timestamp() -> int;
+extern fn sqrt(float x) -> float;
+extern fn log(float x) -> float;
+extern fn cos(float x) -> float;
 // =============================================================================
 
 // -----------------------------------------------------------------------------

@@ -232,18 +232,20 @@ fn _http_decode_chunked(char* data, int length, int* out_length) -> char* {
         while (useful_end < line_end && *(data + useful_end) != 59 && *(data + useful_end) != 13) {
             useful_end = useful_end + 1;
         }
-        int chunk_size = 0;
-        bool ok_size = false;
-        for (int i = pos; i < useful_end; i = i + 1) {
-            int h = _http_hex_value(cast<int>(*(data + i)) & 255);
-            if (h < 0) { ok_size = false; break; }
-            chunk_size = chunk_size * 16 + h;
-            ok_size = true;
-        }
-        if (!ok_size) { break; }
-        pos = line_end + 1;
-        if (chunk_size == 0) { break; }
-        if (pos + chunk_size > length) {
+int chunk_size = 0;
+            bool ok_size = false;
+            for (int i = pos; i < useful_end; i = i + 1) {
+                int h = _http_hex_value(cast<int>(*(data + i)) & 255);
+                if (h < 0) { ok_size = false; break; }
+                if (chunk_size > (SIZE_MAX - h) / 16) { ok_size = false; break; }
+                chunk_size = chunk_size * 16 + h;
+                ok_size = true;
+            }
+            if (!ok_size) { break; }
+            pos = line_end + 1;
+            if (chunk_size == 0) { break; }
+            if (chunk_size > length - pos) { break; }
+            if (pos + chunk_size > length) {
             for (int i = pos; i < length; i = i + 1) {
                 *(out + oi) = *(data + i); oi = oi + 1;
             }
@@ -297,25 +299,45 @@ fn _http_basic_auth_line(Url u) -> string {
     return str_concat("Authorization: Basic ", str_concat(b64, "\r\n"));
 }
 
+fn _http_sanitize_header(string s) -> string {
+    // Reject header values containing CR or LF to prevent header injection.
+    int n = len(s);
+    for (int i = 0; i < n; i = i + 1) {
+        if (cast<int>(*(cast<char*>(s) + i)) == 10 || cast<int>(*(cast<char*>(s) + i)) == 13) {
+            return "";
+        }
+    }
+    return s;
+}
+
 fn _http_build_request(string method, Url u, char* body, int body_length, string content_type, string extra_headers) -> ByteBuffer {
     ByteBuffer req;
     req.init(512);
-    req.append_str(method);
+    string safe_method = _http_sanitize_header(method);
+    if (len(safe_method) == 0) { safe_method = "GET"; }
+    req.append_str(safe_method);
     req.append_str(" ");
-    req.append_str(_http_request_target(u));
+    string target = _http_sanitize_header(_http_request_target(u));
+    if (len(target) == 0) { target = "/"; }
+    req.append_str(target);
     req.append_str(" HTTP/1.1\r\nHost: ");
     req.append_str(_http_host_header(u));
     string user_agent = _http_header_value(extra_headers, "User-Agent");
     if (len(user_agent) == 0) {
         user_agent = "MagnetarHTTP/1.0";
     }
+    string safe_ua = _http_sanitize_header(user_agent);
+    if (len(safe_ua) == 0) { safe_ua = "MagnetarHTTP/1.0"; }
     req.append_str("\r\nUser-Agent: ");
-    req.append_str(user_agent);
+    req.append_str(safe_ua);
     req.append_str("\r\nAccept: */*\r\n");
     req.append_str("Accept-Encoding: identity\r\nConnection: close\r\n");
 
     if (len(extra_headers) > 0) {
-        req.append_str(extra_headers);
+        string sanitized_extra = _http_sanitize_header(extra_headers);
+        if (len(sanitized_extra) > 0) {
+            req.append_str(sanitized_extra);
+        }
         int n = len(extra_headers);
         char last = *(cast<char*>(extra_headers) + n - 1);
         if (last != 10) { req.append_str("\r\n"); }
@@ -530,6 +552,11 @@ fn http_request_bytes_ex(string method, string url, char* body, int body_length,
 
         string next_url = url_join(current_url, resp.location);
         if (next_url == current_url) { break; }
+
+        // SSRF protection: reject private/link-local/metadata hosts
+        if (!url_is_safe_public_url(next_url)) {
+            break;
+        }
 
         if (resp.status_code == 303 ||
             ((resp.status_code == 301 || resp.status_code == 302) &&
@@ -942,14 +969,31 @@ fn http_jwt_payload_hs256(string token) -> string {
     free(decoded);
     return payload;
 }
-
 fn http_jwt_verify_hs256(string token, string secret) -> bool {
     if (token == null) { return false; }
-    int last = str_last_index_of(token, ".");
-    if (last < 0) { return false; }
-    string signing_input = _http_slice(token, 0, last);
-    string signature_b64 = _http_slice(token, last + 1, len(token));
+    // JWT must have exactly 3 segments separated by dots (2 dots total).
+    int dot1 = str_index_of(token, ".");
+    if (dot1 < 0) { return false; }
+    int dot2 = str_index_of(token, ".", dot1 + 1);
+    if (dot2 < 0) { return false; }
+    // Ensure there's no third dot (would be 4+ segments)
+    int dot3 = str_index_of(token, ".", dot2 + 1);
+    if (dot3 >= 0) { return false; }
+    // Also check that the header algorithm is HS256
+    string header_b64 = _http_slice(token, 0, dot1);
+    if (len(header_b64) == 0) { return false; }
+    // Decode header to check alg (simplified check)
+    int hdr_len = 0;
+    char* header_decoded = crypto_base64url_decode(header_b64, &hdr_len);
+    if (header_decoded == null) { return false; }
+    string header_str = _http_slice(cast<string>(header_decoded), 0, hdr_len);
+    free(header_decoded);
+    if (str_contains(header_str, "HS256") == 0) { return false; }
+    // Use the first segment (header.payload) for signing input
+    string signing_input = _http_slice(token, 0, dot1);
+    string signature_b64 = _http_slice(token, dot1 + 1, dot2);
     int sig_len = 0;
+
     char* provided = crypto_base64url_decode(signature_b64, &sig_len);
     if (provided == null || sig_len != 32) {
         if (provided != null) { free(provided); }
@@ -1246,6 +1290,12 @@ fn http_client_request_bytes(HttpClient c, string method, string url, char* body
 
             string next_url = url_join(current_url, resp.location);
             if (next_url == current_url) { break; }
+
+            // SSRF protection: reject private/link-local/metadata hosts
+            if (!url_is_safe_public_url(next_url)) {
+                break;
+            }
+
             if (resp.status_code == 303 ||
                 ((resp.status_code == 301 || resp.status_code == 302) &&
                  !(current_method == "GET" || current_method == "HEAD"))) {

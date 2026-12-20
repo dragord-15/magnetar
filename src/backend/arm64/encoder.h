@@ -38,6 +38,7 @@ void a64_and_reg(A64Buf* b, int rd, int rn, int rm);
 void a64_orr_reg(A64Buf* b, int rd, int rn, int rm);
 void a64_eor_reg(A64Buf* b, int rd, int rn, int rm);
 void a64_lsr_imm(A64Buf* b, int rd, int rn, uint32_t shift); /* LSR x, x, #n */
+void a64_lsl_imm(A64Buf* b, int rd, int rn, uint32_t shift); /* LSL x, x, #n */
 
 /* Memory. X offsets must be 8-byte aligned; byte offsets may be any value. */
 void a64_ldr_x(A64Buf* b, int rt, int rn, uint32_t byte_offset);

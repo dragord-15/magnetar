@@ -117,7 +117,7 @@ void hashmap_stats(HashMap* map) {
     if (!map) return;
     printf("[HashMap] count=%zu  capacity=%zu  collisions=%zu  load=%.2f%%\n",
            map->count, map->capacity, map->collision_count,
-           (double)map->count / (double)map->capacity * 100.0);
+           (float)map->count / (float)map->capacity * 100.0f);
 }
 
 /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -161,7 +161,7 @@ static const struct { const char* word; int token_type; } kw_table[] = {
     {"fixed",       TOK_KW_FIXED},    {"array",     TOK_KW_ARRAY},
     {"byte",        TOK_KW_BYTE},     {"word",      TOK_KW_WORD},
     {"dword",       TOK_KW_DWORD},    {"qword",     TOK_KW_QWORD},
-    {"half",        TOK_KW_HALF},     {"double",      TOK_KW_DOUBLE},
+    {"half",        TOK_KW_HALF},
     {"volatile",    TOK_KW_VOLATILE}, {"register",  TOK_KW_REGISTER},
     {"break",        TOK_KW_BREAK},
     {"continue",    TOK_KW_CONTINUE}, {"switch",    TOK_KW_SWITCH},

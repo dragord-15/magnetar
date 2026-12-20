@@ -99,6 +99,23 @@ static int G_KB_CAPS = 0;
 static int G_KB_DROPPED = 0;
 static int G_KB_SHIFT = 0;
 static int G_KB_CTRL = 0;
+static int G_KB_ALT = 0;
+static int G_KB_DOWN_PTR = 0;
+static int G_MOUSE_MIDDLE = 0;
+static int G_MOUSE_MIDDLE_CLICK = 0;
+static char* G_PFD_SCRATCH = 0;
+static char* G_PEEK_BUF = 0;
+
+// Game Event Ring Buffer (for Pygame-style event polling)
+static const int G_GEV_CAP = 128;
+static int* G_GEV_TYPE = 0;
+static int* G_GEV_A = 0;
+static int* G_GEV_B = 0;
+static int* G_GEV_C = 0;
+static int* G_GEV_D = 0;
+static int* G_GEV_E = 0;
+static int G_GEV_HEAD = 0;
+static int G_GEV_COUNT = 0;
 
 // DRM/KMS state
 static int G_DRM_ACTIVE = 0;
@@ -800,33 +817,99 @@ fn _x11_handle_resize(int new_w, int new_h) -> void {
     }
 }
 
+fn _gui_push_gev(int etype, int a, int b, int c, int d, int e) -> void {
+    if (G_GEV_TYPE == 0) { return; }
+    if (G_GEV_COUNT >= G_GEV_CAP) {
+        // Drop oldest event to keep newest input responsive
+        G_GEV_COUNT = G_GEV_CAP - 1;
+    }
+    int idx = G_GEV_HEAD;
+    G_GEV_TYPE[idx] = etype;
+    G_GEV_A[idx] = a;
+    G_GEV_B[idx] = b;
+    G_GEV_C[idx] = c;
+    G_GEV_D[idx] = d;
+    G_GEV_E[idx] = e;
+    G_GEV_HEAD = G_GEV_HEAD + 1;
+    if (G_GEV_HEAD >= G_GEV_CAP) { G_GEV_HEAD = 0; }
+    G_GEV_COUNT = G_GEV_COUNT + 1;
+}
+
+fn _x11_key_canonical(int kc) -> int {
+    if (kc == 22) { return 8; }
+    if (kc == 23) { return 9; }
+    if (kc == 36 || kc == 104) { return 10; }
+    if (kc == 9) { return 27; }
+    if (kc == 65) { return 32; }
+    if (kc == 119) { return 127; }
+    if (kc == 111) { return 128; }
+    if (kc == 116) { return 129; }
+    if (kc == 113) { return 130; }
+    if (kc == 114) { return 131; }
+    if (kc == 110) { return 132; }
+    if (kc == 115) { return 133; }
+    if (kc == 112) { return 134; }
+    if (kc == 117) { return 135; }
+    if (kc == 118) { return 136; }
+    if (kc == 50) { return 140; }
+    if (kc == 62) { return 141; }
+    if (kc == 37) { return 142; }
+    if (kc == 105) { return 143; }
+    if (kc == 64) { return 144; }
+    if (kc == 108) { return 145; }
+    if (kc == 66) { return 146; }
+    if (kc >= 67 && kc <= 76) { return 151 + (kc - 67); }
+    if (kc == 95) { return 161; }
+    if (kc == 96) { return 162; }
+    if (kc >= 10 && kc <= 19) {
+        int d = kc - 9;
+        if (d == 10) { d = 0; }
+        return 48 + d;
+    }
+    if (kc == 20) { return 45; }
+    if (kc == 21) { return 61; }
+    if (kc == 49) { return 96; }
+    if (kc == 51) { return 92; }
+    if (kc >= 24 && kc <= 35) { return _str_at("qwertyuiop[]", kc - 24); }
+    if (kc >= 38 && kc <= 48) {
+        if (kc == 47) { return 59; }
+        if (kc == 48) { return 39; }
+        return _str_at("asdfghjkl", kc - 38);
+    }
+    if (kc >= 52 && kc <= 61) {
+        if (kc == 59) { return 44; }
+        if (kc == 60) { return 46; }
+        if (kc == 61) { return 47; }
+        return _str_at("zxcvbnm", kc - 52);
+    }
+    return 0 - 1;
+}
+
+fn _x11_mod_mask() -> int {
+    return G_KB_SHIFT + G_KB_CTRL * 2 + G_KB_ALT * 4;
+}
+
 fn _x11_process_events() -> void {
     if (G_X11_ACTIVE == 0) { return; }
 
-    char* pfd = alloc<char>(8);
+    if (G_PFD_SCRATCH == 0) { G_PFD_SCRATCH = alloc<char>(8); }
+    char* pfd = G_PFD_SCRATCH;
     _zero(pfd, 8);
     _wr32(pfd, 0, G_X11_FD);
     _wr16(pfd, 4, 1);
     int pr = sys_poll(pfd, 1, 0);
-    if (pr <= 0) {
-        free(pfd);
-        return;
-    }
-    free(pfd);
+    if (pr <= 0) { return; }
 
-    if (G_X11_EVBUF == 0) {
-        G_X11_EVBUF = alloc<char>(32);
-    }
+    if (G_X11_EVBUF == 0) { G_X11_EVBUF = alloc<char>(32); }
+    if (G_PEEK_BUF == 0) { G_PEEK_BUF = alloc<char>(32); }
 
     int max_ev = 64;
     int ei = 0;
     while (ei < max_ev) {
-        char* pfd2 = alloc<char>(8);
-        _zero(pfd2, 8);
-        _wr32(pfd2, 0, G_X11_FD);
-        _wr16(pfd2, 4, 1);
-        int pr2 = sys_poll(pfd2, 1, 0);
-        free(pfd2);
+        _zero(pfd, 8);
+        _wr32(pfd, 0, G_X11_FD);
+        _wr16(pfd, 4, 1);
+        int pr2 = sys_poll(pfd, 1, 0);
         if (pr2 <= 0) { return; }
 
         _zero(G_X11_EVBUF, 32);
@@ -847,6 +930,7 @@ fn _x11_process_events() -> void {
             int new_h = _rd16(G_X11_EVBUF, 22);
             if (new_w > 0 && new_h > 0 && (new_w != G_XRES || new_h != G_YRES)) {
                 _x11_handle_resize(new_w, new_h);
+                _gui_push_gev(8, new_w, new_h, 0, 0, 0);
             }
         }
         else if (code == X11_EV_BUTTON_PRESS) {
@@ -861,13 +945,26 @@ fn _x11_process_events() -> void {
                     G_MOUSE_CLICK = 1;
                 }
                 G_MOUSE_PREV_BTN = 1;
+                _gui_push_gev(5, 1, bx, by, 0, 0);
+            }
+            else if (btn == 2) {
+                G_MOUSE_MIDDLE = 1;
+                G_MOUSE_MIDDLE_CLICK = 1;
+                _gui_push_gev(5, 2, bx, by, 0, 0);
             }
             else if (btn == 3) {
                 G_MOUSE_RIGHT = 1;
                 G_MOUSE_RIGHT_CLICK = 1;
+                _gui_push_gev(5, 3, bx, by, 0, 0);
             }
-            else if (btn == 4) { G_MOUSE_WHEEL = G_MOUSE_WHEEL - 1; }
-            else if (btn == 5) { G_MOUSE_WHEEL = G_MOUSE_WHEEL + 1; }
+            else if (btn == 4) {
+                G_MOUSE_WHEEL = G_MOUSE_WHEEL - 1;
+                _gui_push_gev(7, 0, 1, bx, by, 0);
+            }
+            else if (btn == 5) {
+                G_MOUSE_WHEEL = G_MOUSE_WHEEL + 1;
+                _gui_push_gev(7, 0, 0 - 1, bx, by, 0);
+            }
         }
         else if (code == X11_EV_BUTTON_RELEASE) {
             int bx = _rd16(G_X11_EVBUF, 24);
@@ -878,45 +975,101 @@ fn _x11_process_events() -> void {
             if (btn == 1) {
                 G_MOUSE_BTN = 0;
                 G_MOUSE_PREV_BTN = 0;
+                _gui_push_gev(6, 1, bx, by, 0, 0);
             }
-            else if (btn == 3) { G_MOUSE_RIGHT = 0; }
+            else if (btn == 2) {
+                G_MOUSE_MIDDLE = 0;
+                _gui_push_gev(6, 2, bx, by, 0, 0);
+            }
+            else if (btn == 3) {
+                G_MOUSE_RIGHT = 0;
+                _gui_push_gev(6, 3, bx, by, 0, 0);
+            }
         }
         else if (code == X11_EV_MOTION_NOTIFY) {
             int mx = _rd16(G_X11_EVBUF, 24);
             int my = _rd16(G_X11_EVBUF, 26);
+            int dx = mx - G_MOUSE_X;
+            int dy = my - G_MOUSE_Y;
             G_MOUSE_X = mx;
             G_MOUSE_Y = my;
+            int bmask = G_MOUSE_BTN + G_MOUSE_MIDDLE * 2 + G_MOUSE_RIGHT * 4;
+            _gui_push_gev(4, bmask, mx, my, dx, dy);
         }
         else if (code == X11_EV_KEY_PRESS) {
             int keycode = _byte_val(*(G_X11_EVBUF + 1));
             if (keycode == 50 || keycode == 62) { G_KB_SHIFT = 1; }
             else if (keycode == 37 || keycode == 105) { G_KB_CTRL = 1; }
+            else if (keycode == 64 || keycode == 108) { G_KB_ALT = 1; }
             else if (keycode == 66) { G_KB_CAPS = 1 - G_KB_CAPS; }
-            else {
-                int k = _x11_key_ascii(keycode);
-                if (k >= 0 && G_KB_COUNT < 64 && G_KB_QUEUE > 0) {
-                    char* q = cast<char*>(G_KB_QUEUE);
-                    *(q + G_KB_HEAD) = k;
-                    if (G_KB_MODQ > 0) {
-                        char* mq = cast<char*>(G_KB_MODQ);
-                        *(mq + G_KB_HEAD) = G_KB_CTRL + G_KB_SHIFT * 2;
-                    }
-                    G_KB_HEAD = G_KB_HEAD + 1;
-                    if (G_KB_HEAD >= 64) { G_KB_HEAD = 0; }
-                    G_KB_COUNT = G_KB_COUNT + 1;
+
+            int ck = _x11_key_canonical(keycode);
+            if (ck >= 0 && ck < 256 && G_KB_DOWN_PTR > 0) {
+                char* kd = cast<char*>(G_KB_DOWN_PTR);
+                *(kd + ck) = 1;
+            }
+            int k = _x11_key_ascii(keycode);
+            if (k >= 0 && G_KB_COUNT < 64 && G_KB_QUEUE > 0) {
+                char* q = cast<char*>(G_KB_QUEUE);
+                *(q + G_KB_HEAD) = k;
+                if (G_KB_MODQ > 0) {
+                    char* mq = cast<char*>(G_KB_MODQ);
+                    *(mq + G_KB_HEAD) = G_KB_CTRL + G_KB_SHIFT * 2;
                 }
+                G_KB_HEAD = G_KB_HEAD + 1;
+                if (G_KB_HEAD >= 64) { G_KB_HEAD = 0; }
+                G_KB_COUNT = G_KB_COUNT + 1;
+            }
+            if (ck >= 0) {
+                int uni = k;
+                if (uni < 0) { uni = 0; }
+                _gui_push_gev(2, ck, uni, _x11_mod_mask(), 0, 0);
             }
         }
         else if (code == X11_EV_KEY_RELEASE) {
             int keycode = _byte_val(*(G_X11_EVBUF + 1));
-            if (keycode == 50 || keycode == 62) { G_KB_SHIFT = 0; }
-            else if (keycode == 37 || keycode == 105) { G_KB_CTRL = 0; }
+            int is_repeat = 0;
+            // Coalesce X11 synthetic auto-repeat (KeyRelease + KeyPress with same keycode & time)
+            _zero(pfd, 8);
+            _wr32(pfd, 0, G_X11_FD);
+            _wr16(pfd, 4, 1);
+            if (sys_poll(pfd, 1, 0) > 0) {
+                _zero(G_PEEK_BUF, 32);
+                int pn = sys_recv(G_X11_FD, G_PEEK_BUF, 32, 66); // MSG_PEEK(2) | MSG_DONTWAIT(64)
+                if (pn == 32) {
+                    int pcode = _byte_val(*(G_PEEK_BUF + 0));
+                    pcode = pcode - (pcode / 128) * 128;
+                    int pkc = _byte_val(*(G_PEEK_BUF + 1));
+                    if (pcode == X11_EV_KEY_PRESS && pkc == keycode) {
+                        int t0 = _fb_u32(G_X11_EVBUF, 4);
+                        int t1 = _fb_u32(G_PEEK_BUF, 4);
+                        if (t0 == t1) {
+                            sys_recv(G_X11_FD, G_PEEK_BUF, 32, 64); // consume synthetic press
+                            is_repeat = 1;
+                        }
+                    }
+                }
+            }
+            if (is_repeat == 0) {
+                if (keycode == 50 || keycode == 62) { G_KB_SHIFT = 0; }
+                else if (keycode == 37 || keycode == 105) { G_KB_CTRL = 0; }
+                else if (keycode == 64 || keycode == 108) { G_KB_ALT = 0; }
+                int ck = _x11_key_canonical(keycode);
+                if (ck >= 0 && ck < 256 && G_KB_DOWN_PTR > 0) {
+                    char* kd = cast<char*>(G_KB_DOWN_PTR);
+                    *(kd + ck) = 0;
+                }
+                if (ck >= 0) {
+                    _gui_push_gev(3, ck, 0, _x11_mod_mask(), 0, 0);
+                }
+            }
         }
         else if (code == X11_EV_CLIENT_MESSAGE) {
             int msg_type = _fb_u32(G_X11_EVBUF, 8);
             int data0 = _fb_u32(G_X11_EVBUF, 12);
             if (msg_type == G_X11_ATOM_WM_PROTO && data0 == G_X11_ATOM_WM_DEL) {
                 G_X11_CLOSE_REQ = 1;
+                _gui_push_gev(1, 0, 0, 0, 0, 0);
             }
         }
         ei = ei + 1;
@@ -958,6 +1111,23 @@ fn _x11_init(int w, int h, string title) -> int {
     G_KB_MODQ = cast<int>(alloc<char>(64));
     G_KB_HEAD = 0;
     G_KB_COUNT = 0;
+    G_KB_DOWN_PTR = cast<int>(alloc<char>(256));
+    _zero(cast<char*>(G_KB_DOWN_PTR), 256);
+    G_KB_SHIFT = 0;
+    G_KB_CTRL = 0;
+    G_KB_ALT = 0;
+
+    G_GEV_TYPE = alloc<int>(G_GEV_CAP);
+    G_GEV_A = alloc<int>(G_GEV_CAP);
+    G_GEV_B = alloc<int>(G_GEV_CAP);
+    G_GEV_C = alloc<int>(G_GEV_CAP);
+    G_GEV_D = alloc<int>(G_GEV_CAP);
+    G_GEV_E = alloc<int>(G_GEV_CAP);
+    G_GEV_HEAD = 0;
+    G_GEV_COUNT = 0;
+
+    G_PFD_SCRATCH = alloc<char>(8);
+    G_PEEK_BUF = alloc<char>(32);
     G_X11_EVBUF = alloc<char>(32);
     G_X11_REQ_BUF = alloc<char>(262144);
 
@@ -966,6 +1136,10 @@ fn _x11_init(int w, int h, string title) -> int {
     G_MOUSE_BTN = 0;
     G_MOUSE_PREV_BTN = 0;
     G_MOUSE_CLICK = 0;
+    G_MOUSE_MIDDLE = 0;
+    G_MOUSE_MIDDLE_CLICK = 0;
+    G_MOUSE_RIGHT = 0;
+    G_MOUSE_RIGHT_CLICK = 0;
 
     sleep_ms(30);
     _x11_process_events();
@@ -973,9 +1147,7 @@ fn _x11_init(int w, int h, string title) -> int {
 }
 
 fn _x11_shutdown() -> void {
-    if (G_X11_ACTIVE == 0) { return; }
-
-    if (G_X11_GC > 0) {
+    if (G_X11_ACTIVE == 1 && G_X11_GC > 0) {
         char* req = alloc<char>(8);
         _zero(req, 8);
         *(req + 0) = X11_OP_FREE_GC;
@@ -984,7 +1156,7 @@ fn _x11_shutdown() -> void {
         _x11_send(req, 8);
         free(req);
     }
-    if (G_X11_WID > 0) {
+    if (G_X11_ACTIVE == 1 && G_X11_WID > 0) {
         char* req = alloc<char>(8);
         _zero(req, 8);
         *(req + 0) = X11_OP_DESTROY_WINDOW;
@@ -996,10 +1168,32 @@ fn _x11_shutdown() -> void {
     if (G_X11_FD > 0) {
         sys_close(G_X11_FD);
     }
+    if (G_X11_AUTH_NAME != 0) { free(G_X11_AUTH_NAME); G_X11_AUTH_NAME = 0; }
+    if (G_X11_AUTH_DATA != 0) { free(G_X11_AUTH_DATA); G_X11_AUTH_DATA = 0; }
     if (G_X11_EVBUF != 0) {
         free(G_X11_EVBUF);
         G_X11_EVBUF = 0;
     }
+    if (G_PEEK_BUF != 0) {
+        free(G_PEEK_BUF);
+        G_PEEK_BUF = 0;
+    }
+    if (G_PFD_SCRATCH != 0) {
+        free(G_PFD_SCRATCH);
+        G_PFD_SCRATCH = 0;
+    }
+    if (G_KB_DOWN_PTR > 0) {
+        free(cast<char*>(G_KB_DOWN_PTR));
+        G_KB_DOWN_PTR = 0;
+    }
+    if (G_GEV_TYPE != 0) { free(G_GEV_TYPE); G_GEV_TYPE = 0; }
+    if (G_GEV_A != 0) { free(G_GEV_A); G_GEV_A = 0; }
+    if (G_GEV_B != 0) { free(G_GEV_B); G_GEV_B = 0; }
+    if (G_GEV_C != 0) { free(G_GEV_C); G_GEV_C = 0; }
+    if (G_GEV_D != 0) { free(G_GEV_D); G_GEV_D = 0; }
+    if (G_GEV_E != 0) { free(G_GEV_E); G_GEV_E = 0; }
+    G_GEV_HEAD = 0;
+    G_GEV_COUNT = 0;
     if (G_X11_REQ_BUF != 0) {
         free(G_X11_REQ_BUF);
         G_X11_REQ_BUF = 0;
@@ -1035,6 +1229,12 @@ fn gui_is_framebuffer() -> int {
 fn gui_set_decorated(int on) -> void {
     if (G_X11_ACTIVE == 1 && G_X11_WID > 0) {
         _x11_set_decorations(G_X11_WID, on);
+    }
+}
+
+fn gui_set_title(string title) -> void {
+    if (G_X11_ACTIVE == 1 && G_X11_WID > 0) {
+        _x11_set_title(G_X11_WID, title);
     }
 }
 
@@ -2049,8 +2249,36 @@ fn gui_key_available() -> int {
 
 fn gui_shift_down() -> int { return G_KB_SHIFT; }
 fn gui_ctrl_down() -> int { return G_KB_CTRL; }
+fn gui_alt_down() -> int { return G_KB_ALT; }
 fn gui_key_ctrl() -> int { return G_KB_LAST_MOD - (G_KB_LAST_MOD / 2) * 2; }
 fn gui_key_shift() -> int { int v = G_KB_LAST_MOD / 2; return v - (v / 2) * 2; }
+
+fn gui_key_down(int ck) -> int {
+    if (ck < 0 || ck >= 256 || G_KB_DOWN_PTR <= 0) { return 0; }
+    char* kd = cast<char*>(G_KB_DOWN_PTR);
+    return _byte_val(*(kd + ck));
+}
+
+fn gui_gev_count() -> int { return G_GEV_COUNT; }
+
+fn gui_gev_clear() -> void {
+    G_GEV_HEAD = 0;
+    G_GEV_COUNT = 0;
+}
+
+fn gui_gev_pop(int* t, int* a, int* b, int* c, int* d, int* e) -> int {
+    if (G_GEV_COUNT <= 0 || G_GEV_TYPE == 0) { return 0; }
+    int r = G_GEV_HEAD - G_GEV_COUNT;
+    if (r < 0) { r = r + G_GEV_CAP; }
+    *t = G_GEV_TYPE[r];
+    *a = G_GEV_A[r];
+    *b = G_GEV_B[r];
+    *c = G_GEV_C[r];
+    *d = G_GEV_D[r];
+    *e = G_GEV_E[r];
+    G_GEV_COUNT = G_GEV_COUNT - 1;
+    return 1;
+}
 
 // Pop the next keyboard character (ASCII / special code), or -1 if empty.
 fn gui_key_poll() -> int {
@@ -2092,6 +2320,7 @@ fn gui_read_mouse() -> void {
     G_MOUSE_CLICK = 0;
     G_MOUSE_WHEEL = 0;
     G_MOUSE_RIGHT_CLICK = 0;
+    G_MOUSE_MIDDLE_CLICK = 0;
 
     if (G_X11_ACTIVE == 1) {
         _x11_process_events();
@@ -2124,6 +2353,8 @@ fn gui_mouse_left() -> int { return G_MOUSE_BTN - (G_MOUSE_BTN / 2) * 2; }
 fn gui_mouse_clicked() -> int { return G_MOUSE_CLICK; }
 fn gui_mouse_right() -> int { return G_MOUSE_RIGHT; }
 fn gui_mouse_right_clicked() -> int { return G_MOUSE_RIGHT_CLICK; }
+fn gui_mouse_middle() -> int { return G_MOUSE_MIDDLE; }
+fn gui_mouse_middle_clicked() -> int { return G_MOUSE_MIDDLE_CLICK; }
 fn gui_mouse_wheel() -> int { return G_MOUSE_WHEEL; }
 
 // ─── UI Classes ──────────────────────────────────────────

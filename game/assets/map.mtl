@@ -1,0 +1,828 @@
+newmtl sheet_metal_rusty
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_000.png
+
+newmtl overgrown_woodplank_texture
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_001.png
+
+newmtl wood_planks1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_002.png
+
+newmtl trash1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_003.png
+
+newmtl doors1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_004.png
+
+newmtl wood4
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_005.png
+
+newmtl atlas1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_006.png
+
+newmtl wood_planks4
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_007.png
+
+newmtl overgrown_white_wood
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_008.png
+
+newmtl chair
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_009.png
+
+newmtl chrome
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_010.png
+
+newmtl riflelauncher_sand_camouflage
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_011.png
+
+newmtl rifle_sand_camouflage
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_012.png
+
+newmtl df_4k_btr80a02
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_013.png
+
+newmtl zerc
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_014.png
+
+newmtl gl1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_015.png
+
+newmtl gl2
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_016.png
+
+newmtl crate
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_017.png
+
+newmtl rockslod
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_018.png
+
+newmtl metal2
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_019.png
+
+newmtl barbed_wire
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_020.png
+
+newmtl overgrown_brick_gray
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_021.png
+
+newmtl items_diffuse
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_022.png
+
+newmtl rock3
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_023.png
+
+newmtl ladder_texture
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_024.png
+
+newmtl metal_barrier
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_025.png
+
+newmtl grid1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_026.png
+
+newmtl metal2_27
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_027.png
+
+newmtl window
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_028.png
+
+newmtl addons1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_029.png
+
+newmtl pallet01
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_030.png
+
+newmtl mrap_cougar4x4
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_031.png
+
+newmtl mrap_cougar4x4_veh_no_name
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_032.png
+
+newmtl mrap_cougar4x4_interior
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_033.png
+
+newmtl mrap_cougar4x4_turret
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_034.png
+
+newmtl rock1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_035.png
+
+newmtl lamp_a
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_036.png
+
+newmtl lamp_a_a
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_037.png
+
+newmtl pack
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_038.png
+
+newmtl chrome_39
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_039.png
+
+newmtl pavementd
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_040.png
+
+newmtl untitled
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_041.png
+
+newmtl metal_aluminum_anodized
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_042.png
+
+newmtl wood_cherry_original1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_043.png
+
+newmtl wood2
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_044.png
+
+newmtl overgrown_wood_texture_3
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_045.png
+
+newmtl overgrown_concrete_ceiling_texture
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_046.png
+
+newmtl roof_wood_1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_047.png
+
+newmtl overgrown_wall_outside_material
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_048.png
+
+newmtl overgrown_wood_bridge
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_049.png
+
+newmtl wall_dirty
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_050.png
+
+newmtl brown_brick
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_051.png
+
+newmtl overgrown_vines
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_052.png
+
+newmtl overgrown_wood_texture
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_053.png
+
+newmtl wood_planks3
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_054.png
+
+newmtl default_prototype
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_055.png
+
+newmtl brick_tumbled_1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_056.png
+
+newmtl overgrown_wood_house_texture
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_057.png
+
+newmtl vacant_wall
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_058.png
+
+newmtl overgrown_cinder_block
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_059.png
+
+newmtl concrete2
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_060.png
+
+newmtl road_barrier1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_061.png
+
+newmtl boxes
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_062.png
+
+newmtl cladding_stucco_white_1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_063.png
+
+newmtl atlas2
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_064.png
+
+newmtl rock1_65
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_065.png
+
+newmtl rock4
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_066.png
+
+newmtl brick1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_067.png
+
+newmtl concrete3_blocks
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_068.png
+
+newmtl overgrown_wall_decay
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_069.png
+
+newmtl wall2
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_070.png
+
+newmtl overgrown_hay
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_071.png
+
+newmtl metal_rust3
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_072.png
+
+newmtl car_glass
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_073.png
+
+newmtl barrel1
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_074.png
+
+newmtl container
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_075.png
+
+newmtl wood_planks
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_076.png
+
+newmtl debris
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_077.png
+
+newmtl concrete5
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_078.png
+
+newmtl rod
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_079.png
+
+newmtl overgrown_stone_texture
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_080.png
+
+newmtl overgrown_wall_2
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_081.png
+
+newmtl 4a6da8fc
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_082.png
+
+newmtl brick_01_d
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_083.png
+
+newmtl roof2
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_084.png
+
+newmtl s_wood_02
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_085.png
+
+newmtl overgrown_brick_red
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_086.png
+
+newmtl trash
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_087.png
+
+newmtl palette
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_088.png
+
+newmtl metal5
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_089.png
+
+newmtl terrain_mat
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_090.png
+
+newmtl tile_travertine_2inch
+Ka 0.18 0.18 0.18
+Kd 1.00000 1.00000 1.00000
+Ks 0.00000 0.00000 0.00000
+Ns 12
+d 1
+illum 2
+map_Kd map_tex/tex_091.png
+

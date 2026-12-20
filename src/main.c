@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,7 +9,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <signal.h>
+#include <time.h>
 #include <ucontext.h>
+#include "version.h"
 #include "backend/backend.h"
 #include "backend/elf_writer.h"
 #include "backend/asm_writer.h"
@@ -24,13 +27,13 @@
 #include "runtime/gc.h"
 #include "utils/diagnostics.h"
 
-#define MAX_LOADED_MODULES 64
-static char* loaded_modules[MAX_LOADED_MODULES];
-static int loaded_module_count = 0;
+#define MAX_LOADED_INCLUDES 64
+static char* loaded_includes[MAX_LOADED_INCLUDES];
+static int loaded_include_count = 0;
 static int preprocess_depth = 0;
 static int preprocess_failed = 0;
 
-/* Module/alias qualifiers such as `math.add(x)` or `m.add(x)` after
+/* Use/alias qualifiers such as `math.add(x)` or `m.add(x)` after
    `use "math.mg" as m;`. There is no real namespace object at runtime, so a
    qualifier is erased from the source before parsing. */
 #define MAX_QUALIFIERS 64
@@ -140,17 +143,33 @@ static size_t rewrite_qualifiers(const char* in, size_t len, char* out,
 }
 
 static int is_already_loaded(const char* name) {
-    for (int i = 0; i < loaded_module_count; i++) {
-        if (strcmp(loaded_modules[i], name) == 0) {
+    for (int i = 0; i < loaded_include_count; i++) {
+        if (strcmp(loaded_includes[i], name) == 0) {
             return 1;
         }
     }
     return 0;
 }
 
-char* preprocess_source(const char* source, const char* source_dir);
+char* preprocess_source(const char* source, const char* source_dir, const char* display_path);
 
-static FILE* try_open_module_path(const char* candidate, char* found_path,
+static char last_use_path[4096] = "";
+
+static int ensure_preprocess_capacity(char** buffer, size_t* capacity, size_t needed) {
+    if (needed <= *capacity) return 1;
+    size_t next_capacity = *capacity;
+    while (next_capacity < needed) {
+        if (next_capacity > ((size_t)-1) / 2) return 0;
+        next_capacity *= 2;
+    }
+    char* next = (char*)realloc(*buffer, next_capacity);
+    if (!next) return 0;
+    *buffer = next;
+    *capacity = next_capacity;
+    return 1;
+}
+
+static FILE* try_open_include_path(const char* candidate, char* found_path,
                                  size_t found_path_size) {
     FILE* f = fopen(candidate, "r");
     if (!f) return NULL;
@@ -163,7 +182,7 @@ static FILE* try_open_module_path(const char* candidate, char* found_path,
     return f;
 }
 
-static FILE* try_open_module_base(const char* base, char* found_path,
+static FILE* try_open_include_base(const char* base, char* found_path,
                                   size_t found_path_size) {
     char candidate[2048];
     size_t n = strlen(base);
@@ -171,14 +190,14 @@ static FILE* try_open_module_base(const char* base, char* found_path,
                             (n >= 3 && strcmp(base + n - 3, ".fc") == 0);
     if (strlen(base) >= sizeof(candidate)) return NULL;
     snprintf(candidate, sizeof(candidate), "%s", base);
-    FILE* f = try_open_module_path(candidate, found_path, found_path_size);
+    FILE* f = try_open_include_path(candidate, found_path, found_path_size);
     if (f || has_supported_ext) return f;
 
     const char* extensions[] = { ".mg", ".fc" };
     for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); i++) {
         if (snprintf(candidate, sizeof(candidate), "%s%s", base, extensions[i]) >= (int)sizeof(candidate))
             continue;
-        f = try_open_module_path(candidate, found_path, found_path_size);
+        f = try_open_include_path(candidate, found_path, found_path_size);
         if (f) return f;
     }
     return NULL;
@@ -189,7 +208,7 @@ static FILE* try_open_joined(const char* directory, const char* name,
     char candidate[2048];
     if (snprintf(candidate, sizeof(candidate), "%s/%s", directory, name) >= (int)sizeof(candidate))
         return NULL;
-    return try_open_module_base(candidate, found_path, found_path_size);
+    return try_open_include_base(candidate, found_path, found_path_size);
 }
 
 static void get_source_dir(const char* filename, char* dir, size_t dir_size) {
@@ -214,20 +233,20 @@ char* resolve_and_load_use(const char* name, const char* source_dir) {
     FILE* f = NULL;
     const char* local_name = name;
     const char* base_dir = source_dir ? source_dir : ".";
-    /* A bare module name prefers the library directory beside its importer. */
+    /* A bare use name prefers the library directory beside its importer. */
     if (!strchr(local_name, '/') && local_name[0] != '/') {
         char candidate[2048];
         if (snprintf(candidate, sizeof(candidate), "%s/lib/%s", base_dir, local_name) < (int)sizeof(candidate))
-            f = try_open_module_base(candidate, path, sizeof(path));
+            f = try_open_include_base(candidate, path, sizeof(path));
     }
     if (!f)
         f = try_open_joined(base_dir, local_name, path, sizeof(path));
     if (!f && local_name[0] != '/')
-        f = try_open_module_base(local_name, path, sizeof(path));
+        f = try_open_include_base(local_name, path, sizeof(path));
     if (!f && !strchr(local_name, '/') && local_name[0] != '/')
         f = try_open_joined("lib", local_name, path, sizeof(path));
 
-    /* Module paths and local lib/ candidates always precede configured/system libraries. */
+    /* Use paths and local lib/ candidates always precede configured/system libraries. */
     const char* env_path = getenv("MAGNETAR_LIB");
     if (!env_path) env_path = getenv("MAGNETAR_PATH");
     if (!env_path) env_path = getenv("MAGNETAR_HOME");
@@ -279,31 +298,32 @@ char* resolve_and_load_use(const char* name, const char* source_dir) {
     }
 
     if (!f) {
-        fprintf(stderr, "Error: Could not resolve use module '%s' from '%s'\n",
+        fprintf(stderr, "Error: Could not resolve use file '%s' from '%s'\n",
                 local_name, base_dir);
         preprocess_failed = 1;
         return strdup("");
     }
 
     char canonical_path[4096];
-    const char* module_key = realpath(path, canonical_path) ? canonical_path : path;
-    if (is_already_loaded(module_key)) {
+    const char* include_key = realpath(path, canonical_path) ? canonical_path : path;
+    snprintf(last_use_path, sizeof(last_use_path), "%s", include_key);
+    if (is_already_loaded(include_key)) {
         fclose(f);
         return strdup("");
     }
-    if (loaded_module_count >= MAX_LOADED_MODULES) {
+    if (loaded_include_count >= MAX_LOADED_INCLUDES) {
         fclose(f);
-        fprintf(stderr, "Error: Maximum loaded module count (%d) exceeded\n", MAX_LOADED_MODULES);
+        fprintf(stderr, "Error: Maximum loaded include count (%d) exceeded\n", MAX_LOADED_INCLUDES);
         preprocess_failed = 1;
         return strdup("");
     }
-    loaded_modules[loaded_module_count++] = strdup(module_key);
+    loaded_includes[loaded_include_count++] = strdup(include_key);
 
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     if (len < 0 || fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
-        fprintf(stderr, "Error: Could not read use module '%s'\n", path);
+        fprintf(stderr, "Error: Could not read use file '%s'\n", path);
         preprocess_failed = 1;
         return strdup("");
     }
@@ -311,7 +331,7 @@ char* resolve_and_load_use(const char* name, const char* source_dir) {
     if (!content) {
         fclose(f);
         preprocess_failed = 1;
-        fprintf(stderr, "Error: Out of memory while reading use module '%s'\n", path);
+        fprintf(stderr, "Error: Out of memory while reading use file '%s'\n", path);
         return strdup("");
     }
     size_t read_bytes = fread(content, 1, len, f);
@@ -319,7 +339,7 @@ char* resolve_and_load_use(const char* name, const char* source_dir) {
         fclose(f);
         free(content);
         preprocess_failed = 1;
-        fprintf(stderr, "Error: Incomplete read of use module '%s'\n", path);
+        fprintf(stderr, "Error: Incomplete read of use file '%s'\n", path);
         return strdup("");
     }
     content[read_bytes] = '\0';
@@ -327,19 +347,29 @@ char* resolve_and_load_use(const char* name, const char* source_dir) {
 
     char resolved_dir[1024];
     get_source_dir(path, resolved_dir, sizeof(resolved_dir));
-    char* preprocessed = preprocess_source(content, resolved_dir);
+    char* preprocessed = preprocess_source(content, resolved_dir, NULL);
     free(content);
     return preprocessed;
 }
 
-char* preprocess_source(const char* source, const char* source_dir) {
+static int mapped_line_count(const char* text, size_t length) {
+    int lines = 0;
+    for (size_t i = 0; i < length; i++) {
+        if (text[i] == '\n') lines++;
+    }
+    if (length > 0 && text[length - 1] != '\n') lines++;
+    return lines;
+}
+
+char* preprocess_source(const char* source, const char* source_dir, const char* display_path) {
     if (preprocess_depth >= 32) {
-        fprintf(stderr, "Error: Maximum module nesting depth (32) exceeded while resolving 'use' chains\n");
+        fprintf(stderr, "Error: Maximum include nesting depth (32) exceeded while resolving 'use' chains\n");
         preprocess_failed = 1;
         char* empty = (char*)malloc(1);
         empty[0] = '\0';
         return empty;
     }
+    int was_top = (preprocess_depth == 0);
     preprocess_depth++;
     size_t source_len = strlen(source);
     size_t buffer_size = source_len * 16 + 262144;
@@ -347,6 +377,30 @@ char* preprocess_source(const char* source, const char* source_dir) {
     buffer[0] = '\0';
     size_t b_len = 0;
     int in_block_comment = 0;
+    int out_line = 1;
+    int src_line = 1;
+
+    /* Phase 3: always provide freestanding real builtins implemented in Magnetar. */
+    if (was_top && !strstr(source, "Magnetar built-in runtime for Phase 3")) {
+        char* runtime_code = resolve_and_load_use("mag_runtime.mg", source_dir);
+        if (runtime_code) {
+            size_t rt_len = strlen(runtime_code);
+            if (ensure_preprocess_capacity(&buffer, &buffer_size, b_len + rt_len + 3)) {
+                if (display_path) {
+                    diag_map_append(out_line, 1, last_use_path, runtime_code, rt_len);
+                }
+                memcpy(buffer + b_len, runtime_code, rt_len);
+                b_len += rt_len;
+                buffer[b_len++] = '\n';
+                buffer[b_len] = '\0';
+                for (size_t k = 0; k < rt_len; k++) {
+                    if (runtime_code[k] == '\n') out_line++;
+                }
+                out_line++;
+            }
+            free(runtime_code);
+        }
+    }
 
     const char* ptr = source;
     while (*ptr) {
@@ -361,6 +415,7 @@ char* preprocess_source(const char* source, const char* source_dir) {
             const char* end_newline = strchr(start_mod, '\n');
             
             if (end_semicolon && (!end_newline || end_semicolon < end_newline)) {
+                const char* skip_begin = ptr;
                 char raw_mod[256];
                 size_t mod_len = end_semicolon - start_mod;
                 if (mod_len >= sizeof(raw_mod)) mod_len = sizeof(raw_mod) - 1;
@@ -369,7 +424,7 @@ char* preprocess_source(const char* source, const char* source_dir) {
 
                 /* `use X as Y;` imports X and registers Y as a qualifier, so
                    `Y.fn()` is parsed as `fn()` (there is no namespace object
-                   at runtime). The alias must not become part of the module
+                   at runtime). The alias must not become part of the use
                    path (`XasY`). */
                 char* as_pos = NULL;
                 for (char* q = raw_mod; *q; q++) {
@@ -405,12 +460,24 @@ char* preprocess_source(const char* source, const char* source_dir) {
                     char* imported_code = resolve_and_load_use(final_mod, source_dir);
                     if (imported_code) {
                         size_t imp_len = strlen(imported_code);
-                        if (b_len + imp_len + 2 < buffer_size) {
-                            memcpy(buffer + b_len, imported_code, imp_len);
-                            b_len += imp_len;
-                            buffer[b_len++] = '\n';
-                            buffer[b_len] = '\0';
+                        if (!ensure_preprocess_capacity(&buffer, &buffer_size,
+                                                        b_len + imp_len + 3)) {
+                            fprintf(stderr, "Error: Out of memory while preprocessing includes\n");
+                            preprocess_failed = 1;
+                            free(imported_code);
+                            free(buffer);
+                            char* empty = (char*)malloc(1);
+                            if (empty) empty[0] = '\0';
+                            return empty;
                         }
+                        if (display_path) {
+                            diag_map_append(out_line, 1, last_use_path, imported_code, imp_len);
+                            out_line += mapped_line_count(imported_code, imp_len) + 1;
+                        }
+                        memcpy(buffer + b_len, imported_code, imp_len);
+                        b_len += imp_len;
+                        buffer[b_len++] = '\n';
+                        buffer[b_len] = '\0';
                         free(imported_code);
                     }
                 }
@@ -418,6 +485,7 @@ char* preprocess_source(const char* source, const char* source_dir) {
                 ptr = end_semicolon + 1;
                 if (*ptr == '\r') ptr++;
                 if (*ptr == '\n') ptr++;
+                src_line += mapped_line_count(skip_begin, (size_t)(ptr - skip_begin));
                 continue;
             }
         }
@@ -430,14 +498,41 @@ char* preprocess_source(const char* source, const char* source_dir) {
                 size_t rlen = rewrite_qualifiers(ptr, line_len, rewritten,
                                                  line_len + 1,
                                                  &in_block_comment);
-                if (b_len + rlen < buffer_size) {
-                    memcpy(buffer + b_len, rewritten, rlen);
-                    b_len += rlen;
-                    buffer[b_len] = '\0';
+                if (!ensure_preprocess_capacity(&buffer, &buffer_size,
+                                                b_len + rlen + 1)) {
+                    fprintf(stderr, "Error: Out of memory while preprocessing includes\n");
+                    preprocess_failed = 1;
+                    free(rewritten);
+                    free(buffer);
+                    char* empty = (char*)malloc(1);
+                    if (empty) empty[0] = '\0';
+                    return empty;
                 }
+                if (display_path) {
+                    diag_map_append(out_line, src_line, display_path, rewritten, rlen);
+                    out_line += mapped_line_count(rewritten, rlen);
+                    src_line += mapped_line_count(ptr, line_len);
+                }
+                memcpy(buffer + b_len, rewritten, rlen);
+                b_len += rlen;
+                buffer[b_len] = '\0';
                 free(rewritten);
             }
-        } else if (b_len + line_len < buffer_size) {
+        } else {
+            if (!ensure_preprocess_capacity(&buffer, &buffer_size,
+                                            b_len + line_len + 1)) {
+                fprintf(stderr, "Error: Out of memory while preprocessing includes\n");
+                preprocess_failed = 1;
+                free(buffer);
+                char* empty = (char*)malloc(1);
+                if (empty) empty[0] = '\0';
+                return empty;
+            }
+            if (display_path) {
+                diag_map_append(out_line, src_line, display_path, ptr, line_len);
+                out_line += mapped_line_count(ptr, line_len);
+                src_line += mapped_line_count(ptr, line_len);
+            }
             memcpy(buffer + b_len, ptr, line_len);
             b_len += line_len;
             buffer[b_len] = '\0';
@@ -460,6 +555,8 @@ static const char* requested_format = NULL; /* explicit --format wins over targe
 static const char* entry_function = "main";
 static int entry_explicit = 0;
 static int bounds_check = 0;
+static int ffi_list_mode = 0;
+static int link_dynamic = 0;
 
 /* Minimum crash diagnostics: if magc itself faults, report the faulting
    instruction pointer, stack/frame pointers and fault address before exiting.
@@ -494,6 +591,19 @@ static void install_crash_handler(void) {
     sigaction(SIGSEGV, &sa, NULL);
 }
 
+static void ffi_print_list(ASTNode* node) {
+    if (!node) return;
+    if (node->type == AST_FUNC_DECL && (node->int_value & 0xFF) == 1) {
+        printf("%s\t%s\t%s\t%s\n",
+               node->token.text ? node->token.text : "?",
+               node->ffi_abi == MAG_ABI_C ? "c" : "mag",
+               node->ffi_library ? node->ffi_library : "-",
+               node->ffi_symbol ? node->ffi_symbol : "-");
+    }
+    for (int i = 0; i < node->child_count; i++)
+        ffi_print_list(node->children[i]);
+}
+
 int compile_file(const char* filename, const char* output_name) {
     FILE* file = fopen(filename, "r");
     if (!file) {
@@ -513,25 +623,26 @@ int compile_file(const char* filename, const char* output_name) {
     source[length] = '\0';
     fclose(file);
 
-    loaded_module_count = 0;
+    loaded_include_count = 0;
     preprocess_failed = 0;
     clear_qualifiers();
+    diag_map_reset();
     char source_dir[1024];
     get_source_dir(filename, source_dir, sizeof(source_dir));
-    char* preprocessed = preprocess_source(source, source_dir);
+    char* preprocessed = preprocess_source(source, source_dir, filename);
     if (preprocess_failed) {
         free(preprocessed);
         free(source);
-        fprintf(stderr, "Error: Module preprocessing failed for '%s'\n", filename);
+        fprintf(stderr, "Error: Include preprocessing failed for '%s'\n", filename);
         return 1;
     }
     free(source);
     source = preprocessed;
 
-    for (int i = 0; i < loaded_module_count; i++) {
-        free(loaded_modules[i]);
+    for (int i = 0; i < loaded_include_count; i++) {
+        free(loaded_includes[i]);
     }
-    loaded_module_count = 0;
+    loaded_include_count = 0;
 
 
     printf("[Magnetar] Compiling %s...\n", filename);
@@ -555,8 +666,16 @@ int compile_file(const char* filename, const char* output_name) {
         return 1;
     }
 
+    if (ffi_list_mode) {
+        printf("name\tabi\tlibrary\tsymbol\n");
+        ffi_print_list(ast);
+        ASTNode_free(ast);
+        GC_shutdown();
+        return 0;
+    }
+
     /* `use` is textual inclusion; warn (but keep the first definition) when
-       two merged modules define the same top-level name. */
+       two merged files define the same top-level name. */
     semantic_warn_redefinitions(ast);
 
     /* Lightweight semantic validation: undefined names and obvious type
@@ -598,6 +717,8 @@ int compile_file(const char* filename, const char* output_name) {
         backend->set_entry(bstate, selected_entry);
     if (backend->set_format)
         backend->set_format(bstate, output_format);
+    if (backend->set_link)
+        backend->set_link(bstate, link_dynamic);
     BackendResult result;
     if (!backend->generate(bstate, ir, &result, object_mode)) {
         fprintf(stderr, "[Magnetar] Code generation failed\n");
@@ -611,8 +732,8 @@ int compile_file(const char* filename, const char* output_name) {
 
     if (object_mode) {
         if (strcmp(output_format, "elf") != 0) {
-            fprintf(stderr, "Error: --format %s cannot be combined with -c (object files are always ELF/MAGO).\n",
-                    output_format);
+            fprintf(stderr, "Error: --format %s cannot be combined with -c (object files are always ELF/MAGO). Use --format=%s without -c to produce %s output.\n",
+                    output_format, output_format, output_format);
             backend_result_free(&result);
             backend->destroy(bstate);
             IRProgram_free(ir);
@@ -641,7 +762,10 @@ int compile_file(const char* filename, const char* output_name) {
     else
         ok = backend->write_executable(output_name, &result);
     if (ok) {
-        size_t total = result.code_size + result.rodata_size;
+        struct stat st;
+        size_t total = (stat(output_name, &st) == 0)
+                     ? (size_t)st.st_size
+                     : result.code_size + result.rodata_size;
         printf("[Magnetar] Success! Created '%s' (%zu bytes)\n", output_name, total);
     } else {
         fprintf(stderr, "[Magnetar] Failed to write '%s'\n", output_name);
@@ -657,11 +781,41 @@ int compile_file(const char* filename, const char* output_name) {
     return ok ? 0 : 1;
 }
 
+static float elapsed_ms(struct timespec start, struct timespec end) {
+    return (float)(end.tv_sec - start.tv_sec) * 1000.0f +
+           (float)(end.tv_nsec - start.tv_nsec) / 1000000.0f;
+}
+
+static void executable_path(const char* output_name, char* buf, size_t cap) {
+    if (output_name && output_name[0] == '/')
+        snprintf(buf, cap, "%s", output_name);
+    else
+        snprintf(buf, cap, "./%s", output_name ? output_name : "a.out");
+}
+
+static int run_executable_once(const char* output_name, float* run_ms) {
+    struct timespec start, end;
+    char path[512];
+    executable_path(output_name, path, sizeof(path));
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl(path, path, NULL);
+        perror("Execution failed");
+        _exit(127);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    *run_ms = elapsed_ms(start, end);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
 int main(int argc, char** argv) {
     install_crash_handler();
     if (argc < 2) {
-        printf("Magnetar Compiler v3.5\n");
-        printf("Usage: %s <source.mg> [-c] [-o <output>] [--target <arch>] [--format <fmt>] [--entry <name>] [--watch|-w]\n", argv[0]);
+        printf("Magnetar Compiler v" MAGNETAR_VERSION "\n");
+        printf("Usage: %s <source.mg> [-c] [-o <output>] [--target <arch>] [--format <fmt>] [--entry <name>] [--link] [--watch|-w] [--burst[=N]] [--version]\n", argv[0]);
         printf("\nOptions:\n");
         printf("  -c                Compile to object file (.o)\n");
         printf("  -o <output>       Output file name\n");
@@ -669,7 +823,11 @@ int main(int argc, char** argv) {
         printf("  --format <fmt>    Output format: elf (default), pe (x86_64 only), asm, bin\n");
         printf("  --entry <name>    Entry function called at startup (default: main)\n");
         printf("  --bounds-check    Reject literal indices outside fixed-array bounds at compile time\n");
+        printf("  --ffi-list        Print extern/FFI declarations as name, abi, library, symbol\n");
+        printf("  --link            Produce a dynamically linked ELF using extern from \"...\" libraries\n");
         printf("  -w, --watch       Live compile and run on file changes\n");
+        printf("  --burst[=N]       Compile once, then run N times with timings (default 10)\n");
+        printf("  --version         Print compiler version\n");
         printf("\nTargets status:\n");
         printf("  x86_64            Stable (ELF64 Linux, PE64 Windows)\n");
         printf("  arm64/aarch64     Working standalone ELF64 AArch64 (native on ARM)\n");
@@ -678,9 +836,13 @@ int main(int argc, char** argv) {
     }
 
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--version") == 0) {
+            printf("Magnetar Compiler v" MAGNETAR_VERSION "\n");
+            return 0;
+        }
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            printf("Magnetar Compiler v3.5\n");
-            printf("Usage: %s <source.mg> [-c] [-o <output>] [--target <arch>] [--format <fmt>] [--entry <name>] [--watch|-w]\n", argv[0]);
+            printf("Magnetar Compiler v" MAGNETAR_VERSION "\n");
+            printf("Usage: %s <source.mg> [-c] [-o <output>] [--target <arch>] [--format <fmt>] [--entry <name>] [--link] [--watch|-w] [--burst[=N]] [--version]\n", argv[0]);
             printf("\nOptions:\n");
             printf("  -c                Compile to object file (.o)\n");
             printf("  -o <output>       Output file name\n");
@@ -688,7 +850,11 @@ int main(int argc, char** argv) {
             printf("  --format <fmt>    Output format: elf (default), pe (x86_64 only), asm, bin\n");
             printf("  --entry <name>    Entry function called at startup (default: main)\n");
             printf("  --bounds-check    Reject literal indices outside fixed-array bounds at compile time\n");
+            printf("  --ffi-list        Print extern/FFI declarations as name, abi, library, symbol\n");
+        printf("  --link            Produce a dynamically linked ELF using extern from \"...\" libraries\n");
             printf("  -w, --watch       Live compile and run on file changes\n");
+        printf("  --burst[=N]       Compile once, then run N times with timings (default 10)\n");
+        printf("  --version         Print compiler version\n");
             printf("  -h, --help        Show this help message\n");
             printf("\nTargets status:\n");
             printf("  x86_64            Stable (ELF64 Linux, PE64 Windows)\n");
@@ -704,6 +870,8 @@ int main(int argc, char** argv) {
     const char* filename = NULL;
     const char* output_name = NULL;
     int watch_mode = 0;
+    int burst_mode = 0;
+    int burst_runs = 10;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-c") == 0) {
@@ -786,6 +954,30 @@ int main(int argc, char** argv) {
             entry_explicit = 1;
         } else if (strcmp(argv[i], "--bounds-check") == 0) {
             bounds_check = 1;
+        } else if (strcmp(argv[i], "--ffi-list") == 0) {
+            ffi_list_mode = 1;
+        } else if (strcmp(argv[i], "--link") == 0) {
+            link_dynamic = 1;
+        } else if (strcmp(argv[i], "--burst") == 0) {
+            burst_mode = 1;
+        } else if (strncmp(argv[i], "--burst=", 8) == 0) {
+            const char* p = argv[i] + 8;
+            if (!*p) {
+                fprintf(stderr, "Error: --burst requires a positive run count\n");
+                return 1;
+            }
+            for (const char* d = p; *d; d++) {
+                if (!isdigit((unsigned char)*d)) {
+                    fprintf(stderr, "Error: invalid --burst count '%s'\n", p);
+                    return 1;
+                }
+            }
+            burst_runs = atoi(p);
+            if (burst_runs < 1) {
+                fprintf(stderr, "Error: --burst requires a positive run count\n");
+                return 1;
+            }
+            burst_mode = 1;
         } else if (strcmp(argv[i], "--watch") == 0 || strcmp(argv[i], "-w") == 0) {
             watch_mode = 1;
         } else if (strncmp(argv[i], "--", 2) == 0) {
@@ -805,6 +997,20 @@ int main(int argc, char** argv) {
     if (strcmp(output_format, "pe") == 0 && strcmp(target_arch, "x86_64") != 0) {
         fprintf(stderr, "Error: PE64 output is only supported with --target x86_64 (got '%s').\n",
                 target_arch);
+        return 1;
+    }
+
+    if (link_dynamic && strcmp(target_arch, "x86_64") != 0) {
+        fprintf(stderr, "Error: --link is only supported with --target x86_64 (got '%s').\n",
+                target_arch);
+        return 1;
+    }
+    if (link_dynamic && strcmp(output_format, "elf") != 0) {
+        fprintf(stderr, "Error: --link requires ELF output (got '%s').\n", output_format);
+        return 1;
+    }
+    if (link_dynamic && object_mode) {
+        fprintf(stderr, "Error: --link cannot be combined with -c object output.\n");
         return 1;
     }
 
@@ -841,6 +1047,23 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (burst_mode) {
+        struct timespec compile_start, compile_end;
+        clock_gettime(CLOCK_MONOTONIC, &compile_start);
+        int ok = compile_file(filename, output_name);
+        clock_gettime(CLOCK_MONOTONIC, &compile_end);
+        if (ok != 0) return ok;
+        float compile_ms = elapsed_ms(compile_start, compile_end);
+        for (int i = 0; i < burst_runs; i++) {
+            float run_ms = 0.0f;
+            int status = run_executable_once(output_name, &run_ms);
+            printf("⚡ burst #%d: compile %.0fms → run %.1fms\n",
+                   i + 1, compile_ms, run_ms);
+            if (status != 0) return status;
+        }
+        return 0;
+    }
+
     if (!watch_mode) {
         return compile_file(filename, output_name);
     }
@@ -866,7 +1089,7 @@ int main(int argc, char** argv) {
         child_pid = fork();
         if (child_pid == 0) {
             char abs_output[512];
-            snprintf(abs_output, sizeof(abs_output), "./%s", output_name);
+            executable_path(output_name, abs_output, sizeof(abs_output));
             execl(abs_output, abs_output, NULL);
             perror("Execution failed");
             exit(1);
@@ -894,7 +1117,18 @@ int main(int argc, char** argv) {
 
             if (child_pid > 0) {
                 kill(child_pid, SIGTERM);
-                waitpid(child_pid, NULL, 0);
+                int reaped = 0;
+                for (int tries = 0; tries < 20; tries++) {
+                    if (waitpid(child_pid, NULL, WNOHANG) == child_pid) {
+                        reaped = 1;
+                        break;
+                    }
+                    usleep(50000);
+                }
+                if (!reaped) {
+                    kill(child_pid, SIGKILL);
+                    waitpid(child_pid, NULL, 0);
+                }
                 child_pid = 0;
             }
 
@@ -902,7 +1136,7 @@ int main(int argc, char** argv) {
                 child_pid = fork();
                 if (child_pid == 0) {
                      char abs_output[512];
-                     snprintf(abs_output, sizeof(abs_output), "./%s", output_name);
+                     executable_path(output_name, abs_output, sizeof(abs_output));
                      execl(abs_output, abs_output, NULL);
                      perror("Execution failed");
                      exit(1);

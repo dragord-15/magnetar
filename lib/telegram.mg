@@ -321,13 +321,15 @@ fn tg_api_call(string token, string method, string json_body, int timeout_ms) ->
     res.raw_body = "";
 
     if (timeout_ms <= 0) { timeout_ms = 35000; }
-    string url = str_concat("https://api.telegram.org/bot", str_concat(token, str_concat("/", method)));
+    // Use Authorization header instead of embedding token in URL (prevents leak in logs/proxies)
+    string auth_header = str_concat("Authorization: Bearer ", token);
+    string url = "https://api.telegram.org/bot";
 
     HttpResponse resp;
     if (len(json_body) > 0) {
-        resp = http_request_ex("POST", url, json_body, "application/json", "", true, timeout_ms, true);
+        resp = http_request_ex("POST", url, json_body, "application/json", auth_header, true, timeout_ms, true);
     } else {
-        resp = http_request_ex("GET", url, "", "", "", true, timeout_ms, true);
+        resp = http_request_ex("GET", url, "", "", auth_header, true, timeout_ms, true);
     }
 
     if (resp.error != "") {

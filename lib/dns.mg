@@ -143,6 +143,10 @@ fn _dns_build_query(string hostname, char* packet) -> int {
     pos = pos + 1;
     int current_len = 0;
     int d_len = len(hostname);
+    
+    // DNS spec: max 255 bytes for domain name, total packet <= 512 bytes
+    if (d_len > 255) { d_len = 255; }
+
     char* d_ptr = cast<char*>(hostname);
 
     for (int i = 0; i < d_len; i = i + 1) {
@@ -152,7 +156,9 @@ fn _dns_build_query(string hostname, char* packet) -> int {
             label_len_pos = pos;
             pos = pos + 1;
             current_len = 0;
+            if (pos >= 512) { break; }
         } else {
+            if (pos >= 512) { break; }
             *(packet + pos) = c;
             pos = pos + 1;
             current_len = current_len + 1;
@@ -163,6 +169,7 @@ fn _dns_build_query(string hostname, char* packet) -> int {
     pos = pos + 1;
 
     // QTYPE = A (1), QCLASS = IN (1)
+    if (pos + 4 > 512) { pos = 12; return 12; }
     *(packet + pos) = 0; *(packet + pos + 1) = 1;
     *(packet + pos + 2) = 0; *(packet + pos + 3) = 1;
     pos = pos + 4;
@@ -247,23 +254,54 @@ fn dns_resolve_with_server(string hostname, string server_ip) -> Ipv4Addr {
 }
 
 // الدالة الرئيسية: تجرّب عدة خوادم DNS عامة حتى ينجح أحدها.
-fn dns_resolve(string hostname) -> Ipv4Addr {
+// خوادم DNS الافتراضية (يمكن تجاوزها بإدخال عناوين IP يدوياً).
+const int DNS_DEF[4] = {1, 1, 1, 1};   // Cloudflare
+const int DNS_GGL[4] = {8, 8, 8, 8};   // Google
+const int DNS_QD9[4] = {9, 9, 9, 9};   // Quad9
+const int DNS_QD9_ALT[4] = {208, 67, 222, 222}; // Quad9 alternative
+
+// الدالة الرئيسية: تجرّب عدة خوادم DNS publiques حتى ينجح أحدها.
+// السيرفرات تُمرَّر بأرقام IP مقسمة لأربعة أعداد صحيحة (أוקטتات).
+// passing 0 for any octet يتسبب في استخدام القيم الافتراضية.
+fn dns_resolve(string hostname, int s0, int s1, int s2, int s3) -> Ipv4Addr {
     Ipv4Addr direct = dns_parse_ipv4(hostname);
     if (direct.valid) {
         return direct;
     }
 
-    Ipv4Addr result = dns_resolve_via(hostname, 1, 1, 1, 1);
+    // Use provided servers or fall back to defaults
+    int use_s0 = (s0 != 0) ? s0 : DNS_DEF[0];
+    int use_s1 = (s1 != 0) ? s1 : DNS_DEF[1];
+    int use_s2 = (s2 != 0) ? s2 : DNS_DEF[2];
+    int use_s3 = (s3 != 0) ? s3 : DNS_DEF[3];
+
+    Ipv4Addr result = dns_resolve_via(hostname, use_s0, use_s1, use_s2, use_s3);
     if (result.valid) { return result; }
 
-    result = dns_resolve_via(hostname, 8, 8, 8, 8);
+    use_s0 = (s0 != 0) ? s0 : DNS_GGL[0];
+    use_s1 = (s1 != 0) ? s1 : DNS_GGL[1];
+    use_s2 = (s2 != 0) ? s2 : DNS_GGL[2];
+    use_s3 = (s3 != 0) ? s3 : DNS_GGL[3];
+
+    result = dns_resolve_via(hostname, use_s0, use_s1, use_s2, use_s3);
     if (result.valid) { return result; }
 
-    result = dns_resolve_via(hostname, 9, 9, 9, 9);
+    use_s0 = (s0 != 0) ? s0 : DNS_QD9[0];
+    use_s1 = (s1 != 0) ? s1 : DNS_QD9[1];
+    use_s2 = (s2 != 0) ? s2 : DNS_QD9[2];
+    use_s3 = (s3 != 0) ? s3 : DNS_QD9[3];
+
+    result = dns_resolve_via(hostname, use_s0, use_s1, use_s2, use_s3);
     if (result.valid) { return result; }
 
-    result = dns_resolve_via(hostname, 208, 67, 222, 222);
+    use_s0 = (s0 != 0) ? s0 : DNS_QD9_ALT[0];
+    use_s1 = (s1 != 0) ? s1 : DNS_QD9_ALT[1];
+    use_s2 = (s2 != 0) ? s2 : DNS_QD9_ALT[2];
+    use_s3 = (s3 != 0) ? s3 : DNS_QD9_ALT[3];
+
+    result = dns_resolve_via(hostname, use_s0, use_s1, use_s2, use_s3);
     if (result.valid) { return result; }
 
-    return dns_resolve_via(hostname, 8, 8, 4, 4);
+    // fallback to first default
+    return dns_resolve_via(hostname, DNS_DEF[0], DNS_DEF[1], DNS_DEF[2], DNS_DEF[3]);
 }

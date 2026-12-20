@@ -31,7 +31,7 @@ typedef struct {
     int         level;                  /* مستوى الترجمة (0=أول) */
     JobStatus   status;
     int         exit_code;
-    double      compile_time_ms;        /* زمن الترجمة بالمللي ثانية */
+    float       compile_time_ms;        /* زمن الترجمة بالمللي ثانية */
 } CompileJob;
 
 typedef struct {
@@ -64,6 +64,6 @@ int  scheduler_scan_deps(const char* filename,
                          char deps[][256], int max_deps);
 
 /* ── دالة مساعدة: وقت بالمللي ثانية ── */
-double scheduler_now_ms(void);
+float scheduler_now_ms(void);
 
 #endif /* MAGNETAR_JOB_SCHEDULER_H */

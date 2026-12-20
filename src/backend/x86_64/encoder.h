@@ -33,6 +33,7 @@ typedef struct {
     size_t capacity;
 } PatchTable;
 
+void ensure_space(CodeGen* cg, size_t extra);
 CodeGen* cg_create(size_t initial_capacity);
 void cg_destroy(CodeGen* cg);
 uint8_t* cg_get_buffer(CodeGen* cg);
@@ -114,6 +115,7 @@ PatchTable* pt_create(void);
 void pt_destroy(PatchTable* pt);
 void pt_add_patch(PatchTable* pt, size_t position, const char* label, bool is_label);
 int pt_resolve_patches(CodeGen* cg, PatchTable* pt);
+void pt_set_abs_base(uint64_t base, uint32_t pool_start);
 
 void cg_emit_mov_reg_mem(CodeGen* cg, X64Register reg, X64Register base, int32_t offset);
 void cg_emit_mov_mem_reg(CodeGen* cg, X64Register base, int32_t offset, X64Register reg);

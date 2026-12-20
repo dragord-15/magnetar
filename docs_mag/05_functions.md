@@ -1,142 +1,45 @@
-# 05 — الدوال
+# 5. Multi-weapons
 
-> **TL;DR**
-> - الشكل العام: `fn name(Type a, Type b) -> ReturnType { ... }`، ويمكن حذف `-> void`.
-> - **ترتيب التعريفات لا يهم** داخل نفس الملف: يمكنك استدعاء دالة معرَّفة **بعد** `main`.
-> - البنى تُمرَّر **بالقيمة** افتراضياً، والمؤشرات تمرّ كما هي (`int*`).
-> - الاستدعاء الذاتي مدعوم: `factorial` و `fib` مثالان جاهزان.
-> - أسماء الدوال المدمجة **محجوزة** (`print`, `len`, `alloc`, `new`, `exit`, ...) — راجع [09_builtins.md](09_builtins.md).
+## Overview
+The weapon system allows switching between different weapon types with distinct statistics and behavior.
 
-**حالة الدعم:** ✅ مستقر
+### Weapon Types
+- **Rifle (0)**: Balanced weapon, 12-round magazine, 34 damage per shot, 0.115s fire interval, 220m range, low recoil (0.020), moderate shake (0.045), minimal spread (0.0015), non-piercing, cyan tracer
+- **SMG (1)**: Fast-fire weapon, 30-round magazine, 15 damage per shot, 0.072s fire interval, 140m range, low recoil (0.012), low shake (0.030), moderate spread (0.012), non-piercing, orange tracer
+- **Rail (2)**: High-damage weapon, 4-round magazine, 110 damage per shot, 0.75s fire interval, 300m range, high recoil (0.075), high shake (0.18), no spread, piercing, cyan tracer
 
-## تعريف دالة
+### Weapon Switching
+- **Number keys**: Press 1, 2, or 3 to switch to the corresponding weapon
+- **Mouse wheel**: Scroll up/down to cycle weapons forward/backward
+- **Auto-reload**: Weapon automatically reloads when empty (if not already reloading)
+- **Reload manual**: Press R to reload current weapon (if not full magazine)
 
-الهيكل العام:
+### HUD Display
+- Current weapon and ammo shown at bottom-left: `WEAPON 1 AMMO 12/12`
+- Reload bar shown when reloading
+- Weapon name displayed in HUD with `game_weapon_name()`
 
-```c
-fn name(Type arg1, Type arg2) -> ReturnType {
-    ...
-    return value;
-}
-```
+### Fire Logic
+- Left-click fires current weapon
+- Ammo decremented per shot
+- Fire cooldown per weapon type (`WEAPONS[weapon].fireInterval`)
+- Recoil accumulation per weapon type (`WEAPONS[weapon].recoil`)
+- Screen shake per weapon type (`WEAPONS[weapon].shake`)
+- Tracer color per weapon type (`WEAPONS[weapon].tracerColor`)
+- Spread applied to shot direction (SMG has noticeable spread 0.012, Rifle/Rail are accurate with 0.0015/0.0)
+- Piercing (Rail only): shots can hit multiple enemies within range (`WEAPONS[weapon].pierce`)
 
-- عند عدم وجود قيمة إرجاع، يمكن حذف `-> ReturnType` أو كتابة `-> void`.
+### Per-Weapon Ammo
+- Each weapon has independent ammo count (`game->ammo`)
+- Magazine size per weapon from `WEAPONS[weapon].magSize`
+- Reload refills to current weapon's magSize
+- R key checks `ammo < WEAPONS[weapon].magSize` before starting reload
 
-```c
-fn add(int a, int b) -> int {
-    return a + b;
-}
-
-fn banner() -> void {
-    print("=== demo ===\n");
-}
-
-fn hello() {
-    print("hi\n");
-}
-```
-
-## استدعاء الدوال
-
-```c
-fn main() {
-    banner();
-    print(add(3, 4));   // 7
-}
-```
-
-## الاستدعاء الذاتي (Recursion)
-
-```c
-fn factorial(int n) -> int {
-    if (n <= 1) {
-        return 1;
-    }
-    return n * factorial(n - 1);
-}
-```
-
-## استدعاء دالة من دالة أخرى
-
-```c
-fn square(int n) -> int {
-    return n * n;
-}
-
-fn sum_of_squares(int a, int b) -> int {
-    return square(a) + square(b);
-}
-```
-
-## الدوال والمصفوفات/المؤشرات
-
-تُمرَّر البنى بالقيمة افتراضياً، والمؤشرات كما هي:
-
-```c
-fn increment(int* v) -> int {
-    *v = *v + 1;
-    return *v;
-}
-
-fn manhattan(Point p) -> int {
-    let dx = p.x;
-    let dy = p.y;
-    if (dx < 0) { dx = -dx; }
-    if (dy < 0) { dy = -dy; }
-    return dx + dy;
-}
-```
-
-## مثال كامل
-
-```c
-fn add(int a, int b) -> int { return a + b; }
-fn square(int n) -> int { return n * n; }
-fn sum_of_squares(int a, int b) -> int { return square(a) + square(b); }
-
-fn factorial(int n) -> int {
-    if (n <= 1) { return 1; }
-    return n * factorial(n - 1);
-}
-
-fn fib(int n) -> int {
-    if (n < 2) { return n; }
-    return fib(n - 1) + fib(n - 2);
-}
-
-fn banner() -> void {
-    print("=== functions demo ===\n");
-}
-
-fn main() {
-    banner();
-    print(add(3, 4));            print("\n"); // 7
-    print(sum_of_squares(3, 4)); print("\n"); // 25
-    print(factorial(6));         print("\n"); // 720
-    print(fib(10));              print("\n"); // 55
-}
-```
-
-## قواعد مهمة
-
-- **الترتيب:** لا يهم داخل نفس الملف — استدعاء دالة معرَّفة **بعد** نقطة الاستدعاء يعمل (المترجم يجمع الرموز أولاً).
-- **المعاملات:** بالصيغة `Type name` مفصولة بفواصل، والنوع مكتوب لكل معامل.
-- **`return`:** إلزامي في الدوال غير `void`، ويمكن الاستغناء عنه في `void`.
-- **أسماء الدوال المدمجة محجوزة:** مثل `print`, `len`, `alloc`, `new`, `exit` — راجع
-  [09_builtins.md](09_builtins.md).
-
-> **متى يظهر `error: Undefined symbol 'X'`؟** الخطأ يأتي من مرحلة توليد الشيفرة حين لا يُعثر على
-> تعريف للرمز المستدعى. الأسباب العملية:
->
-> | السبب | المثال | الحل |
-> |-------|--------|------|
-> | استدعاء دالة مدمجة بلا تصريح | `sqrt(2.0)` | أضف `extern fn sqrt(float) -> float;` — راجع [09_builtins.md](09_builtins.md) |
-> | استدعاء دالة غير موجودة (خطأ مطبعي) | `nosuchfn(1)` | صحّح الاسم |
-> | استدعاء دالة عضو (method) داخل `class`/`struct` باسمها المجرّد | `magnitude()` | استخدم `this.magnitude()` |
->
-> راجع [13_debugging.md](13_debugging.md) لطريقة قراءة رسائل الخطأ.
-
----
-**السابق:** [04_control_flow.md](04_control_flow.md) |
-**التالي:** [06_structs_enums.md](06_structs_enums.md) |
-**الفهرس:** [README.md](README.md)
+### Selftest Checks
+- `game_weapon_capacity(0)==12` (rifle magazine)
+- `game_weapon_capacity(1)==30` (SMG magazine)
+- `game_weapon_capacity(2)==4` (Rail magazine)
+- Rifle can kill enemy in one shot (hp 80→0)
+- SMG requires multiple shots (hp 80→55→20→0)
+- Rail can one-shot tank (hp 240→0)
+- Weapon switching resets reload timer and ammo to new weapon's capacity

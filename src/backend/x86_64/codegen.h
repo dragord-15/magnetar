@@ -3,6 +3,7 @@
 
 #include "../../parser/ast.h"
 #include "../../ir/ir.h"
+#include "../backend.h"
 #include "encoder.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -41,10 +42,12 @@ typedef struct {
     int label_counter;
     int temp_stack_offset;
     bool is_object_mode;
+    bool is_dynamic_mode;
 } AsmGen;
 
 void AsmGen_init(AsmGen* gen, IRProgram* ir);
 void AsmGen_set_entry_name(const char* name);
+void AsmGen_set_dynamic(bool enabled);
 bool AsmGen_generate(AsmGen* gen);
 uint8_t* AsmGen_get_native_code(AsmGen* gen, size_t* out_size);
 uint8_t* AsmGen_get_data_section(AsmGen* gen, size_t* out_size);
@@ -53,5 +56,13 @@ void AsmGen_free(AsmGen* gen);
 int AsmGen_get_func_count(void);
 const char* AsmGen_get_func_name(int index);
 int AsmGen_get_func_pos(int index);
+
+int AsmGen_get_needed_count(void);
+const char* AsmGen_get_needed(int index);
+int AsmGen_get_dynamic_import_count(void);
+DynamicImport* AsmGen_get_dynamic_imports(void);
+uint32_t AsmGen_get_pool_start(void);
+void AsmGen_set_abs_layout(uint64_t base, uint32_t pool_start);
+int AsmGen_resolve_patches(AsmGen* gen);
 
 #endif // MAGNETAR_ASM_GEN_H

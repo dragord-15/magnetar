@@ -228,42 +228,8 @@ fn base64_encode(char* data, int length) -> string {
 // 4. Message Integrity Check (64-bit Keyed Checksum / Token Tag)
 // ----------------------------------------------------------------------------
 
-// Calculates a 64-bit keyed MAC (using FNV-1a 64-bit with key mixing)
+// Calculates an HMAC-SHA256 keyed tag (replaces insecure FNV-1a MAC)
 // Used for tamper-proof session tokens and API signatures
 fn crypto_keyed_tag(string key, string message) -> string {
-    char* pkey = cast<char*>(key);
-    char* pmsg = cast<char*>(message);
-    let klen = str_len(key);
-    let mlen = str_len(message);
-    
-    let hash = 1469598103934665603; // FNV offset basis 64-bit
-    let prime = 1099511628211;      // FNV prime 64-bit
-    
-    // Hash key first
-    let i = 0;
-    while (i < klen) {
-        let b = cast<int>(pkey[i]) & 255;
-        hash = hash ^ b;
-        hash = hash * prime;
-        i = i + 1;
-    }
-    
-    // Hash message
-    i = 0;
-    while (i < mlen) {
-        let b = cast<int>(pmsg[i]) & 255;
-        hash = hash ^ b;
-        hash = hash * prime;
-        i = i + 1;
-    }
-    
-    // Output 16-hex char signature
-    char* out = alloc<char>(17);
-    for (int j = 0; j < 16; j = j + 1) {
-        let shift = (15 - j) * 4;
-        let nib = (hash >> shift) & 15;
-        out[j] = _nibble_to_hex(nib);
-    }
-    out[16] = 0;
-    return cast<string>(out);
+    return crypto_hmac_sha256_hex(key, message);
 }

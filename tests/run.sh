@@ -145,7 +145,7 @@ EOF
     local use_out
     use_out="$(cd "$use_root/run" && ./local-use 2>/dev/null)"
     if [[ "$use_out" != "1 42" ]]; then
-      echo "FAIL  use-relative-search — expected local module priority and nested .fc lookup"
+      echo "FAIL  use-relative-search — expected local use priority and nested .fc lookup"
       echo "        actual: $use_out"
       fail=$((fail+1)); failed_names+=("use-relative-search")
     else
@@ -185,14 +185,14 @@ use "folder";
 fn main() { }
 EOF
   if err="$("$MAGC" "$use_root/project/missing.mg" -o "$use_root/run/missing" 2>&1)"; then
-    echo "FAIL  use-missing-module — unresolved module was accepted"
-    fail=$((fail+1)); failed_names+=("use-missing-module")
-  elif ! grep -qF "Could not resolve use module 'folder'" <<<"$err"; then
-    echo "FAIL  use-missing-module — missing clear resolution error"
+    echo "FAIL  use-missing-include — unresolved use was accepted"
+    fail=$((fail+1)); failed_names+=("use-missing-include")
+  elif ! grep -qF "Could not resolve use file 'folder'" <<<"$err"; then
+    echo "FAIL  use-missing-include — missing clear resolution error"
     echo "$err" | head -4 | sed 's/^/        /'
-    fail=$((fail+1)); failed_names+=("use-missing-module")
+    fail=$((fail+1)); failed_names+=("use-missing-include")
   else
-    [[ $VERBOSE -eq 1 ]] && echo "ok    use-missing-module"
+    [[ $VERBOSE -eq 1 ]] && echo "ok    use-missing-include"
     pass=$((pass+1))
   fi
 }

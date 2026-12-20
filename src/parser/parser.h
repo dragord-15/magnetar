@@ -9,6 +9,7 @@ typedef struct {
     Token current_token;
     Token next_token;
     bool has_error;
+    bool suppress_errors;
     int loop_depth;   /* enclosing while/for/do bodies: `continue` target */
     int switch_depth; /* `switch` is desugared to an if/else chain: `break` is a no-op there */
 } Parser;

@@ -1,4 +1,6 @@
 #include "lexer.h"
+#include "../utils/diagnostics.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -9,6 +11,7 @@ void Lexer_init(Lexer* lexer, const char* source) {
     lexer->position = 0;
     lexer->line = 1;
     lexer->column = 1;
+    lexer->keep_comments = false;
 }
 
 static char peek(Lexer* lexer) {
@@ -33,31 +36,38 @@ static char advance(Lexer* lexer) {
     return c;
 }
 
-static void skip_whitespace_and_comments(Lexer* lexer) {
-    while (1) {
-        char c = peek(lexer);
-        if (isspace(c)) {
+static void skip_whitespace(Lexer* lexer) {
+    while (isspace((unsigned char)peek(lexer))) advance(lexer);
+}
+
+void Lexer_set_keep_comments(Lexer* lexer, bool enabled) {
+    if (lexer) lexer->keep_comments = enabled;
+}
+
+static Token make_token(TokenType type, const char* text, int length, int line, int col);
+
+/* Consumes a comment starting at the current position and returns it as a
+   token, preserving line/column by using advance() for every character. */
+static Token scan_comment(Lexer* lexer) {
+    int start_pos = lexer->position;
+    int start_line = lexer->line;
+    int start_col = lexer->column;
+    if (peek(lexer) == '/' && peek_next(lexer) == '/') {
+        while (peek(lexer) != '\n' && peek(lexer) != '\0') advance(lexer);
+    } else {
+        advance(lexer); // '/'
+        advance(lexer); // '*'
+        while (peek(lexer) != '\0' &&
+               !(peek(lexer) == '*' && peek_next(lexer) == '/')) {
             advance(lexer);
-        } else if (c == '/' && peek_next(lexer) == '/') {
-            // Line comment
-            while (peek(lexer) != '\n' && peek(lexer) != '\0') {
-                advance(lexer);
-            }
-        } else if (c == '/' && peek_next(lexer) == '*') {
-            // Block comment
-            advance(lexer);
-            advance(lexer);
-            while (peek(lexer) != '\0' && !(peek(lexer) == '*' && peek_next(lexer) == '/')) {
-                advance(lexer);
-            }
-            if (peek(lexer) != '\0') {
-                advance(lexer); // '*'
-                advance(lexer); // '/'
-            }
-        } else {
-            break;
+        }
+        if (peek(lexer) != '\0') {
+            advance(lexer); // '*'
+            advance(lexer); // '/'
         }
     }
+    return make_token(TOK_COMMENT, lexer->source + start_pos,
+                      lexer->position - start_pos, start_line, start_col);
 }
 
 static Token make_token(TokenType type, const char* text, int length, int line, int col) {
@@ -75,7 +85,7 @@ static TokenType check_keyword(const char* text, int len) {
         {"int", TOK_KW_INT}, {"float", TOK_KW_FLOAT}, {"bool", TOK_KW_BOOL}, {"char", TOK_KW_CHAR},
         {"string", TOK_KW_STRING}, {"void", TOK_KW_VOID}, {"auto", TOK_KW_AUTO}, {"any", TOK_KW_ANY},
         {"byte", TOK_KW_BYTE}, {"word", TOK_KW_WORD}, {"dword", TOK_KW_DWORD}, {"qword", TOK_KW_QWORD},
-        {"half", TOK_KW_HALF}, {"double", TOK_KW_DOUBLE},
+        {"half", TOK_KW_HALF},
         {"fixed", TOK_KW_FIXED}, {"dyn", TOK_KW_DYN}, {"slice", TOK_KW_SLICE},
         {"array", TOK_KW_ARRAY}, {"tuple", TOK_KW_TUPLE}, {"range", TOK_KW_RANGE},
         {"ptr", TOK_KW_PTR}, {"ref", TOK_KW_REF}, {"own", TOK_KW_OWN}, {"raw", TOK_KW_RAW}, {"null", TOK_KW_NULL},
@@ -108,9 +118,18 @@ static TokenType check_keyword(const char* text, int len) {
 }
 
 Token Lexer_next_token(Lexer* lexer) {
-    skip_whitespace_and_comments(lexer);
+    for (;;) {
+        skip_whitespace(lexer);
+        bool is_comment = peek(lexer) == '/' &&
+                          (peek_next(lexer) == '/' || peek_next(lexer) == '*');
+        if (is_comment) {
+            Token comment = scan_comment(lexer);
+            if (lexer->keep_comments) return comment;
+            Token_free(&comment);
+            continue;
+        }
 
-    int start_pos = lexer->position;
+        int start_pos = lexer->position;
     int start_col = lexer->column;
     int start_line = lexer->line;
     char c = advance(lexer);
@@ -118,8 +137,8 @@ Token Lexer_next_token(Lexer* lexer) {
     if (c == '\0') return make_token(TOK_EOF, "EOF", 3, start_line, start_col);
 
     // Identifiers and keywords
-    if (isalpha(c) || c == '_') {
-        while (isalnum(peek(lexer)) || peek(lexer) == '_') {
+    if (isalpha((unsigned char)c) || c == '_') {
+        while (isalnum((unsigned char)peek(lexer)) || peek(lexer) == '_') {
             advance(lexer);
         }
         int len = lexer->position - start_pos;
@@ -129,45 +148,79 @@ Token Lexer_next_token(Lexer* lexer) {
     }
 
     // Numbers
-    if (isdigit(c)) {
+    if (isdigit((unsigned char)c)) {
         /* Radix prefixes: 0x/0X (hex), 0b/0B (binary), 0o/0O (octal).
            Digit separators (`1_000_000`) are accepted everywhere a digit is. */
         if (c == '0' && (peek(lexer) == 'x' || peek(lexer) == 'X')) {
             advance(lexer); // consume x/X
-            while (isxdigit(peek(lexer)) || peek(lexer) == '_') advance(lexer);
+            int digits = 0;
+            while (isxdigit((unsigned char)peek(lexer)) || peek(lexer) == '_') {
+                if (isxdigit((unsigned char)peek(lexer))) digits++;
+                advance(lexer);
+            }
+            if (digits == 0) {
+                diag_report_error(start_line, start_col, "Expected hexadecimal digits after '0x'",
+                                  "0x", "Add at least one hex digit (0-9, a-f)");
+            }
             int len = lexer->position - start_pos;
             return make_token(TOK_INT_LITERAL, lexer->source + start_pos, len, start_line, start_col);
         }
         if (c == '0' && (peek(lexer) == 'b' || peek(lexer) == 'B')) {
             advance(lexer); // consume b/B
-            while ((peek(lexer) == '0' || peek(lexer) == '1') || peek(lexer) == '_')
+            int digits = 0;
+            while ((peek(lexer) == '0' || peek(lexer) == '1') || peek(lexer) == '_') {
+                if (peek(lexer) == '0' || peek(lexer) == '1') digits++;
                 advance(lexer);
+            }
+            if (digits == 0) {
+                diag_report_error(start_line, start_col, "Expected binary digits after '0b'",
+                                  "0b", "Add at least one binary digit (0 or 1)");
+            }
             int len = lexer->position - start_pos;
             return make_token(TOK_INT_LITERAL, lexer->source + start_pos, len, start_line, start_col);
         }
         if (c == '0' && (peek(lexer) == 'o' || peek(lexer) == 'O')) {
             advance(lexer); // consume o/O
-            while ((peek(lexer) >= '0' && peek(lexer) <= '7') || peek(lexer) == '_')
+            int digits = 0;
+            while ((peek(lexer) >= '0' && peek(lexer) <= '7') || peek(lexer) == '_') {
+                if (peek(lexer) >= '0' && peek(lexer) <= '7') digits++;
                 advance(lexer);
+            }
+            if (digits == 0) {
+                diag_report_error(start_line, start_col, "Expected octal digits after '0o'",
+                                  "0o", "Add at least one octal digit (0-7)");
+            }
             int len = lexer->position - start_pos;
             return make_token(TOK_INT_LITERAL, lexer->source + start_pos, len, start_line, start_col);
         }
-        while (isdigit(peek(lexer)) || peek(lexer) == '_') advance(lexer);
-        if (peek(lexer) == '.' && isdigit(peek_next(lexer))) {
+        while (isdigit((unsigned char)peek(lexer)) || peek(lexer) == '_') advance(lexer);
+        int is_float = 0;
+        if (peek(lexer) == '.' && isdigit((unsigned char)peek_next(lexer))) {
             advance(lexer); // consume .
-            while (isdigit(peek(lexer)) || peek(lexer) == '_') advance(lexer);
-            if (peek(lexer) == 'e' || peek(lexer) == 'E') {
-                /* Optional exponent: 1e10, 1.5e-3 */
-                int save = lexer->position;
-                advance(lexer);
-                if (peek(lexer) == '+' || peek(lexer) == '-') advance(lexer);
-                if (isdigit(peek(lexer))) {
-                    while (isdigit(peek(lexer)) || peek(lexer) == '_') advance(lexer);
-                } else {
-                    lexer->position = save; /* not an exponent after all */
-                }
+            is_float = 1;
+            while (isdigit((unsigned char)peek(lexer)) || peek(lexer) == '_') advance(lexer);
+        }
+        if (peek(lexer) == 'e' || peek(lexer) == 'E') {
+            /* Optional exponent: 1e10, 1.5e-3 */
+            int save_pos = lexer->position;
+            int save_line = lexer->line;
+            int save_col = lexer->column;
+            advance(lexer);
+            if (peek(lexer) == '+' || peek(lexer) == '-') advance(lexer);
+            if (isdigit((unsigned char)peek(lexer))) {
+                is_float = 1;
+                while (isdigit((unsigned char)peek(lexer)) || peek(lexer) == '_') advance(lexer);
+            } else {
+                lexer->position = save_pos; /* not an exponent after all */
+                lexer->line = save_line;
+                lexer->column = save_col;
             }
-            if (peek(lexer) == 'f' || peek(lexer) == 'F') advance(lexer);
+        }
+        if (peek(lexer) == 'f' || peek(lexer) == 'F') {
+            advance(lexer);
+            is_float = 1;
+        }
+        if (is_float) {
             int len = lexer->position - start_pos;
             return make_token(TOK_FLOAT_LITERAL, lexer->source + start_pos, len, start_line, start_col);
         }
@@ -181,21 +234,40 @@ Token Lexer_next_token(Lexer* lexer) {
             if (peek(lexer) == '\\') advance(lexer); // skip escape
             advance(lexer);
         }
-        if (peek(lexer) == '"') advance(lexer);
+        if (peek(lexer) == '"') {
+            advance(lexer);
+        } else {
+            diag_report_error(start_line, start_col, "Unterminated string literal",
+                              NULL, "Add a closing quote");
+        }
         int len = lexer->position - start_pos;
         return make_token(TOK_STRING_LITERAL, lexer->source + start_pos, len, start_line, start_col);
     }
 
     // Characters
     if (c == '\'') {
-        /* An escape sequence consumes the backslash *and* the escaped
-           character, so that `'\''` ends at its own closing quote instead of
-           swallowing the escaped quote. */
-        if (peek(lexer) == '\\') {
-            advance(lexer); // consume '\'
+        if (peek(lexer) == '\0') {
+            diag_report_error(start_line, start_col, "Unterminated character literal",
+                              NULL, "Add a closing single quote");
+        } else {
+            if (peek(lexer) == '\\') {
+                advance(lexer); // consume '\'
+                if (peek(lexer) == '\0') {
+                    diag_report_error(start_line, start_col, "Unterminated character literal",
+                                      NULL, "Add a closing single quote");
+                } else {
+                    advance(lexer);
+                }
+            } else {
+                advance(lexer);
+            }
+            if (peek(lexer) == '\'') {
+                advance(lexer);
+            } else {
+                diag_report_error(start_line, start_col, "Unterminated character literal",
+                                  NULL, "Add a closing single quote");
+            }
         }
-        advance(lexer);     // consume the (possibly escaped) character
-        if (peek(lexer) == '\'') advance(lexer);
         int len = lexer->position - start_pos;
         return make_token(TOK_CHAR_LITERAL, lexer->source + start_pos, len, start_line, start_col);
     }
@@ -264,7 +336,12 @@ Token Lexer_next_token(Lexer* lexer) {
         case '?': return make_token(TOK_QUESTION, "?", 1, start_line, start_col);
     }
 
-    return make_token(TOK_UNKNOWN, lexer->source + start_pos, 1, start_line, start_col);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Unknown character '%c'", c >= 32 && c <= 126 ? c : '?');
+        diag_report_error(start_line, start_col, msg, NULL,
+                          "Remove it or replace it with a valid operator");
+        continue;
+    }
 }
 
 void Token_free(Token* token) {

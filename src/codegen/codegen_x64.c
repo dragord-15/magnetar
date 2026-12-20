@@ -395,15 +395,20 @@ void pt_add_patch(PatchTable* pt, size_t position, const char* label, bool is_la
 void pt_resolve_patches(CodeGen* cg, PatchTable* pt) {
     for (size_t i = 0; i < pt->count; i++) {
         if (pt->patches[i].is_label) continue;
+        const char *name = pt->patches[i].label_name;
+        bool absolute = strncmp(name, "@abs:", 5) == 0;
+        if (absolute) name += 5;
         for (size_t j = 0; j < pt->count; j++) {
-            if (pt->patches[j].is_label && 
-                strcmp(pt->patches[i].label_name, pt->patches[j].label_name) == 0) {
-                int32_t offset = (int32_t)(pt->patches[j].position - pt->patches[i].position - 4);
+            if (pt->patches[j].is_label &&
+                strcmp(name, pt->patches[j].label_name) == 0) {
                 size_t pos = pt->patches[i].position;
-                cg->buffer[pos] = offset & 0xFF;
-                cg->buffer[pos + 1] = (offset >> 8) & 0xFF;
-                cg->buffer[pos + 2] = (offset >> 16) & 0xFF;
-                cg->buffer[pos + 3] = (offset >> 24) & 0xFF;
+                uint32_t value = absolute
+                    ? (uint32_t)(0x400078ULL + pt->patches[j].position)
+                    : (uint32_t)(int32_t)(pt->patches[j].position - pos - 4);
+                cg->buffer[pos]     = value & 0xFF;
+                cg->buffer[pos + 1] = (value >> 8) & 0xFF;
+                cg->buffer[pos + 2] = (value >> 16) & 0xFF;
+                cg->buffer[pos + 3] = (value >> 24) & 0xFF;
                 break;
             }
         }
