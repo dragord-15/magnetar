@@ -22,3 +22,12 @@ game/assets/map.obj
 silide.glb
 silide_game_scene.blend
 silide_game_scene.blend1
+
+# 3D/game assets and binaries (not part of the language source)
+*.blend
+*.blend1
+*.fbx
+*.glb
+*.obj
+map_viewer
+OvergrownMesh/
